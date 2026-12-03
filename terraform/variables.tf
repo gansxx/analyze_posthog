@@ -102,3 +102,29 @@ variable "enable_scheduler" {
   type        = bool
   default     = false
 }
+
+variable "admin_token" {
+  description = "Admin bearer/header token protecting dashboard, state, and cloud config/test APIs"
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "ingest_api_key" {
+  description = "API key protecting /api/capture and /api/replay/capture endpoints"
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "rate_limit_rpm" {
+  description = "Per-IP API rate limit (requests per minute)"
+  type        = number
+  default     = 120
+}
+
+variable "allowed_origins" {
+  description = "Comma-separated CORS/Origin allowlist for POST requests (empty allows all)"
+  type        = string
+  default     = ""
+}

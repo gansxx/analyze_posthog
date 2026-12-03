@@ -641,3 +641,83 @@ test('demo server HTTP API: dynamic GCP cloud config update and status', async (
         await new Promise((resolve) => server.close(resolve))
     }
 })
+
+test('demo server security: admin auth, ingest API key, security headers, and rate limiting', async () => {
+    const server = createDemoServer({
+        adminToken: 'super-secret-admin-token',
+        ingestApiKey: 'ingest-key-123',
+        rateLimitRpm: 10,
+        allowedOrigins: ['https://allowed.example.com'],
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        // 1. Auth status is public & reports authRequired without leaking secrets
+        const authStatus = await fetch(`${baseUrl}/api/auth/status`)
+        assert.equal(authStatus.status, 200)
+        assert.equal(authStatus.headers.get('x-content-type-options'), 'nosniff')
+        assert.equal(authStatus.headers.get('x-frame-options'), 'SAMEORIGIN')
+        const authData = await authStatus.json()
+        assert.equal(authData.authRequired, true)
+        assert.equal(authData.ingestKeyRequired, true)
+        assert.equal(authData.authenticated, false)
+
+        // 2. Unauthenticated admin & cloud routes return 401
+        assert.equal((await fetch(`${baseUrl}/api/dashboard`)).status, 401)
+        assert.equal((await fetch(`${baseUrl}/api/cloud/status`)).status, 401)
+        assert.equal((await fetch(`${baseUrl}/api/cloud/test`, { method: 'POST' })).status, 401)
+
+        // 3. Unauthenticated capture returns 401
+        const unauthCap = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'u1' }),
+        })
+        assert.equal(unauthCap.status, 401)
+
+        // 4. Disallowed Origin returns 403
+        const badOrigin = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: 'https://evil.example.com',
+                'X-API-Key': 'ingest-key-123',
+            },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'u1' }),
+        })
+        assert.equal(badOrigin.status, 403)
+
+        // 5. Valid ingest key succeeds
+        const goodCap = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: 'https://allowed.example.com',
+                'X-API-Key': 'ingest-key-123',
+            },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'u1' }),
+        })
+        assert.equal(goodCap.status, 200)
+
+        // 6. Valid admin token succeeds on protected routes
+        const goodDash = await fetch(`${baseUrl}/api/dashboard`, {
+            headers: { 'X-Admin-Token': 'super-secret-admin-token' },
+        })
+        assert.equal(goodDash.status, 200)
+
+        // 7. Rate limit triggers 429 after 10 requests in 1 min
+        let got429 = false
+        for (let i = 0; i < 8; i++) {
+            const r = await fetch(`${baseUrl}/api/auth/status`)
+            if (r.status === 429) {
+                got429 = true
+                break
+            }
+        }
+        assert.equal(got429, true)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})

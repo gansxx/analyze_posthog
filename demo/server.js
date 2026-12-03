@@ -12,6 +12,14 @@ import {
     processWebAnalyticsEvent,
 } from '../src/index.js'
 import { createGcpCloudManager } from './gcp-cloud.js'
+import {
+    applySecurityHeaders,
+    createRateLimiter,
+    extractBearerOrHeaderToken,
+    getClientIp,
+    isOriginAllowed,
+    safeTokenEqual,
+} from './security.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = join(__dirname, 'public')
@@ -60,7 +68,53 @@ function readJsonBody(req) {
     })
 }
 
-export function createDemoServer() {
+export function createDemoServer(options = {}) {
+    const adminToken = (options.adminToken ?? process.env.ADMIN_TOKEN ?? '').trim()
+    const ingestApiKey = (options.ingestApiKey ?? process.env.INGEST_API_KEY ?? '').trim()
+    const rateLimitRpm = Number(options.rateLimitRpm ?? process.env.RATE_LIMIT_RPM ?? 120)
+    const allowedOriginsRaw = options.allowedOrigins ?? process.env.ALLOWED_ORIGINS ?? ''
+    const allowedOrigins = Array.isArray(allowedOriginsRaw)
+        ? allowedOriginsRaw
+        : String(allowedOriginsRaw)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+
+    const checkRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: rateLimitRpm })
+
+    function isAdminAuthorized(req) {
+        if (!adminToken) return true
+        const token = extractBearerOrHeaderToken(req, ['x-admin-token'])
+        return safeTokenEqual(token, adminToken)
+    }
+
+    function requireAdminAuth(req, res) {
+        if (isAdminAuthorized(req)) return true
+        sendJson(res, 401, {
+            ok: false,
+            error: 'Unauthorized: missing or invalid X-Admin-Token / Bearer token',
+        })
+        return false
+    }
+
+    function requireIngestAuth(req, res, body) {
+        if (!ingestApiKey) return true
+        const headerKey = extractBearerOrHeaderToken(req, ['x-api-key'])
+        const bodyKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
+        if (safeTokenEqual(headerKey, ingestApiKey) || safeTokenEqual(bodyKey, ingestApiKey)) {
+            return true
+        }
+        // Allow authenticated admin UI sessions to test capture in the sandbox
+        if (adminToken && isAdminAuthorized(req)) {
+            return true
+        }
+        sendJson(res, 401, {
+            ok: false,
+            error: 'Unauthorized: missing or invalid X-API-Key / api_key',
+        })
+        return false
+    }
+
     // Purely in-memory state for the visual sandbox (zero database)
     /** @type {Array<{ id: string, receivedAt: string, rawEvent: Record<string, any>, result: Record<string, any> }>} */
     let records = []
@@ -203,18 +257,42 @@ export function createDemoServer() {
     }
 
     const server = createServer(async (req, res) => {
+        applySecurityHeaders(res)
         try {
             const url = new URL(req.url || '/', 'http://127.0.0.1')
             const pathname = url.pathname
+            const clientIp = getClientIp(req)
+
+            if (pathname.startsWith('/api/')) {
+                if (req.method === 'POST' && !isOriginAllowed(req, allowedOrigins)) {
+                    sendJson(res, 403, { ok: false, error: 'Forbidden: Origin not allowed' })
+                    return
+                }
+                const rl = checkRateLimit(clientIp)
+                if (!rl.allowed) {
+                    res.setHeader('Retry-After', String(rl.retryAfterSec))
+                    sendJson(res, 429, {
+                        ok: false,
+                        error: `Too Many Requests (limit ${rateLimitRpm}/min)`,
+                    })
+                    return
+                }
+            }
+
+            if (req.method === 'GET' && pathname === '/api/auth/status') {
+                sendJson(res, 200, {
+                    ok: true,
+                    authRequired: Boolean(adminToken),
+                    ingestKeyRequired: Boolean(ingestApiKey),
+                    authenticated: isAdminAuthorized(req),
+                })
+                return
+            }
 
             if (req.method === 'POST' && pathname === '/api/capture') {
                 const body = await readJsonBody(req)
+                if (!requireIngestAuth(req, res, body)) return
                 const now = new Date()
-                const clientIp =
-                    (typeof req.headers['x-forwarded-for'] === 'string' &&
-                        req.headers['x-forwarded-for'].split(',')[0].trim()) ||
-                    req.socket?.remoteAddress ||
-                    '127.0.0.1'
 
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
                 const batchSentAt = body.sent_at ?? null
@@ -241,6 +319,7 @@ export function createDemoServer() {
 
             if (req.method === 'POST' && pathname === '/api/replay/capture') {
                 const body = await readJsonBody(req)
+                if (!requireIngestAuth(req, res, body)) return
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
                 ingestReplaySnapshots(rawBatch)
 
@@ -249,6 +328,10 @@ export function createDemoServer() {
                     recordings: listReplayMetadata(),
                     sessions: getSessions(),
                 })
+                return
+            }
+
+            if (pathname.startsWith('/api/') && !requireAdminAuth(req, res)) {
                 return
             }
 

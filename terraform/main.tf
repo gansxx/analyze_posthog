@@ -150,6 +150,22 @@ resource "google_cloud_run_v2_service" "web_analytics" {
         name  = "CLOUD_FLUSH_INTERVAL_MS"
         value = tostring(var.flush_interval_ms)
       }
+      env {
+        name  = "ADMIN_TOKEN"
+        value = var.admin_token
+      }
+      env {
+        name  = "INGEST_API_KEY"
+        value = var.ingest_api_key
+      }
+      env {
+        name  = "RATE_LIMIT_RPM"
+        value = tostring(var.rate_limit_rpm)
+      }
+      env {
+        name  = "ALLOWED_ORIGINS"
+        value = var.allowed_origins
+      }
     }
   }
 
