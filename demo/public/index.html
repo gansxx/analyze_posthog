@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PostHog 无状态网页数据分析可视化测试台</title>
+    <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-brand">
+            <span class="logo-dot"></span>
+            <div>
+                <h1>PostHog 无状态 Web Analytics 实时提取演示台</h1>
+                <p class="subtitle">纯内存无数据库解耦核心 · 实时展示 Capture → 清洗归一 → Elements Chain → 热力图 → Sessions v3</p>
+            </div>
+        </div>
+        <div class="topbar-controls">
+            <label class="control-group">
+                <span>模拟入站来源</span>
+                <select id="traffic-preset">
+                    <option value="direct">Direct (直接访问)</option>
+                    <option value="google_cpc">Google Ads (cpc + gclid)</option>
+                    <option value="chatgpt_ai">ChatGPT AI 推荐 (chat.openai.com)</option>
+                    <option value="social_fbclid">Meta Paid Social (fbclid)</option>
+                    <option value="email_newsletter">Email Newsletter (utm_medium=email)</option>
+                    <option value="organic_search">Google 自然搜索 (google.com)</option>
+                </select>
+            </label>
+            <label class="control-group checkbox-label" title="模拟客户端时钟比服务端快 12.5 秒，观察 sent_at 偏差校准">
+                <input type="checkbox" id="toggle-skew" />
+                <span>时钟偏差 +12.5s</span>
+            </label>
+            <label class="control-group checkbox-label" title="注入 ph_product_tours 冗余缓存属性，观察 bloat stripping">
+                <input type="checkbox" id="toggle-bloat" />
+                <span>注入 Bloat 脏字段</span>
+            </label>
+            <label class="control-group checkbox-label" title="服务端剥离 $ip">
+                <input type="checkbox" id="toggle-anon-ip" />
+                <span>IP 匿名化</span>
+            </label>
+            <button id="btn-new-session" class="btn btn-secondary">新建会话</button>
+            <button id="btn-reset" class="btn btn-danger">清空数据</button>
+            <a href="/dashboard" target="_blank" rel="noopener noreferrer" class="btn btn-primary">📊 数据看板 (Dashboard)</a>
+        </div>
+    </header>
+
+    <main class="split-layout">
+        <!-- 左侧：用户交互沙盒 -->
+        <section class="panel sandbox-panel">
+            <div class="panel-header">
+                <h2>1. 模拟用户交互沙盒（CloudNote Web App）</h2>
+                <div style="display:flex;align-items:center;gap:6px;">
+                    <span id="rec-badge" class="badge badge-rec">● REC 录制中</span>
+                    <span id="scroll-meter" class="badge badge-info">滚动深度: 0px</span>
+                </div>
+            </div>
+
+            <div class="browser-chrome">
+                <div class="browser-dots"><span></span><span></span><span></span></div>
+                <div id="virtual-url-bar" class="url-bar">https://demo.cloudnote.app/</div>
+                <div id="virtual-referrer-tag" class="ref-tag">ref: $direct</div>
+            </div>
+
+            <div id="sandbox-scroll-area" class="sandbox-scroll-area">
+                <div id="sandbox-app" class="sandbox-app">
+                    <nav class="sandbox-nav" data-ph-region="navbar">
+                        <div class="brand-name">CloudNote</div>
+                        <div class="nav-links">
+                            <button class="nav-link active" data-route="/">首页</button>
+                            <button class="nav-link" data-route="/pricing">定价</button>
+                            <button class="nav-link" data-route="/docs">文档</button>
+                            <button class="nav-link" data-route="/signup">注册</button>
+                        </div>
+                    </nav>
+
+                    <!-- 页面内容区，由 app.js 按路由切换 -->
+                    <div id="sandbox-view" class="sandbox-view"></div>
+
+                    <!-- 底部通用高级模拟触发区 -->
+                    <div class="special-actions-card">
+                        <h3>高级交互 / 异常测试触发器</h3>
+                        <div class="action-buttons">
+                            <button id="btn-rage-target" class="btn btn-warning" type="button">
+                                连续快速点击测试 ($rageclick)
+                            </button>
+                            <button id="btn-identify" class="btn btn-secondary" type="button">
+                                触发 $identify + $set
+                            </button>
+                            <button id="btn-web-vitals" class="btn btn-secondary" type="button">
+                                上报 $web_vitals
+                            </button>
+                            <button id="btn-console-logs" class="btn btn-secondary" type="button">
+                                触发 Console 日志 (rrweb)
+                            </button>
+                            <a id="ext-docs-link" class="btn btn-outline" href="https://posthog.com/docs/web-analytics" target="_blank" rel="noopener noreferrer">
+                                外链点击 ($external_click_url) ↗
+                            </a>
+                        </div>
+                    </div>
+
+                    <!-- 模拟长文章滚动区用于触发 scrolldepth -->
+                    <div class="scroll-demo-block">
+                        <h4>向下滚动测试页面阅读深度（切换路由时随 $pageleave 自动提取 scrolldepth）</h4>
+                        <p>PostHog 在用户离开页面或切换 SPA 路由时，会记录上一页面的最大垂直滚动像素 <code>$prev_pageview_max_scroll</code>，并在无状态管线中结合 <code>$prev_pageview_pathname</code> 自动合成热力图滚动深度记录。</p>
+                        <div class="scroll-spacer">
+                            <span>深度标记点 · 50% 阅读位置</span>
+                        </div>
+                        <div class="scroll-spacer">
+                            <span>深度标记点 · 100% 页面底部</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- 右侧：PostHog 无状态管线实时透视面板 -->
+        <section class="panel inspector-panel">
+            <div class="panel-header">
+                <h2>2. PostHog 无状态提取结果透视</h2>
+                <span id="capture-status" class="badge badge-ok">无状态管道就绪 (0 事件)</span>
+            </div>
+
+            <!-- 实时会话 KPI 概览条 -->
+            <div class="kpi-strip">
+                <div class="kpi-card">
+                    <span class="kpi-label">$channel_type</span>
+                    <strong id="kpi-channel" class="kpi-value">-</strong>
+                    <span id="kpi-channel-rule" class="kpi-sub">等待事件</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">$is_bounce (跳出)</span>
+                    <strong id="kpi-bounce" class="kpi-value">-</strong>
+                    <span id="kpi-bounce-reason" class="kpi-sub">PV&lt;2 且 无交互 且 &lt;10s</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">PV / 交互事件</span>
+                    <strong id="kpi-counts" class="kpi-value">0 / 0</strong>
+                    <span id="kpi-urls" class="kpi-sub">0 个页面</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">会话时长</span>
+                    <strong id="kpi-duration" class="kpi-value">0s</strong>
+                    <span id="kpi-session-id" class="kpi-sub">session: -</span>
+                </div>
+            </div>
+
+            <!-- 切换标签 -->
+            <div class="tabs">
+                <button class="tab-btn active" data-tab="events">事件流与清洗对比</button>
+                <button class="tab-btn" data-tab="elements">DOM Elements Chain</button>
+                <button class="tab-btn" data-tab="heatmap">热力图与滚动深度</button>
+                <button class="tab-btn" data-tab="sessions">Sessions v3 & 归因</button>
+                <button class="tab-btn" data-tab="replay">Session Replay 回放</button>
+                <button class="tab-btn" data-tab="cloud">☁️ GCP 云端配置与测试</button>
+            </div>
+
+            <div class="tab-panels">
+                <!-- Tab 1: 事件流与 Raw vs Processed 对比 -->
+                <div id="tab-events" class="tab-panel active">
+                    <div class="events-split">
+                        <div class="event-list-pane">
+                            <div class="pane-title">已捕获事件时间线</div>
+                            <ul id="event-timeline" class="event-timeline"></ul>
+                        </div>
+                        <div class="event-detail-pane">
+                            <div id="event-meta-badges" class="meta-badges"></div>
+                            <div class="diff-grid">
+                                <div class="json-box">
+                                    <div class="json-box-title">原始 Capture Payload</div>
+                                    <pre id="raw-json">{}</pre>
+                                </div>
+                                <div class="json-box">
+                                    <div class="json-box-title">提取后的 ProcessedEvent</div>
+                                    <pre id="processed-json">{}</pre>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 2: DOM Elements Chain -->
+                <div id="tab-elements" class="tab-panel">
+                    <div class="elements-container">
+                        <div class="pane-title">选中事件的序列化 `elements_chain` 字符串</div>
+                        <pre id="elements-chain-raw" class="code-strip">请点击沙盒中的任意按钮或链接，再选择一个 $autocapture / $rageclick 事件</pre>
+                        <div class="pane-title">层级结构解析（Target → Ancestors）</div>
+                        <div id="elements-visual-list" class="elements-visual-list"></div>
+                    </div>
+                </div>
+
+                <!-- Tab 3: Heatmap & Scroll Depth -->
+                <div id="tab-heatmap" class="tab-panel">
+                    <div class="heatmap-layout">
+                        <div class="heatmap-canvas-wrap">
+                            <div class="pane-title">16px 网格分桶热力图分布（SCALE_FACTOR = 16）</div>
+                            <canvas id="heatmap-canvas" width="520" height="320"></canvas>
+                        </div>
+                        <div class="heatmap-table-wrap">
+                            <div class="pane-title">提取的 HeatmapEvent 列表</div>
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>type</th>
+                                        <th>(x, y)</th>
+                                        <th>viewport</th>
+                                        <th>url path</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="heatmap-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 4: Sessions v3 & Channel Attribution -->
+                <div id="tab-sessions" class="tab-panel">
+                    <div class="sessions-layout">
+                        <div class="pane-title">聚合会话列表（Stateless Sessions v3）</div>
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Session ID</th>
+                                    <th>Channel</th>
+                                    <th>Bounce</th>
+                                    <th>PV / Auto</th>
+                                    <th>Duration</th>
+                                    <th>Entry → Exit</th>
+                                </tr>
+                            </thead>
+                            <tbody id="sessions-tbody"></tbody>
+                        </table>
+                        <div class="pane-title" style="margin-top: 12px;">当前选中会话完整结构</div>
+                        <pre id="session-json" class="json-full">{}</pre>
+                    </div>
+                </div>
+
+                <!-- Tab 5: Session Replay Playback -->
+                <div id="tab-replay" class="tab-panel">
+                    <div class="replay-toolbar">
+                        <label class="control-group">
+                            <span>选择会话录屏</span>
+                            <select id="replay-session-select"></select>
+                        </label>
+                        <button id="btn-replay-reload" class="btn btn-secondary" type="button">刷新并解压 Brotli 块</button>
+                        <span id="replay-compression-badge" class="badge badge-ok">Brotli: -</span>
+                    </div>
+
+                    <div class="replay-kpi-row">
+                        <span class="replay-kpi">活跃时长: <strong id="replay-active-ms">0ms</strong></span>
+                        <span class="replay-kpi">点击: <strong id="replay-clicks">0</strong></span>
+                        <span class="replay-kpi">输入: <strong id="replay-inputs">0</strong></span>
+                        <span class="replay-kpi">鼠标轨迹: <strong id="replay-mouse">0</strong></span>
+                        <span class="replay-kpi">Console (I/W/E): <strong id="replay-console-counts">0/0/0</strong></span>
+                    </div>
+
+                    <div class="replay-stage-wrap">
+                        <div class="replay-stage-header">
+                            <span id="replay-url-label" class="replay-url-label">https://demo.cloudnote.app/</span>
+                        </div>
+                        <div class="replay-viewport">
+                            <iframe id="replay-stage-frame" title="Session Replay Stage" sandbox="allow-same-origin"></iframe>
+                            <div id="replay-ripple-layer" class="replay-ripple-layer"></div>
+                            <div id="replay-cursor" class="replay-cursor" aria-hidden="true"></div>
+                        </div>
+                        <div class="replay-controls">
+                            <button id="btn-replay-play" class="btn btn-primary" type="button">▶ 播放</button>
+                            <input id="replay-scrubber" type="range" min="0" max="1000" value="0" />
+                            <span id="replay-time-label" class="replay-time-label">0.0s / 0.0s</span>
+                            <select id="replay-speed" title="倍速">
+                                <option value="1">1x</option>
+                                <option value="2">2x</option>
+                                <option value="4">4x</option>
+                            </select>
+                            <label class="checkbox-label" style="font-size:11px;">
+                                <input type="checkbox" id="replay-skip-inactive" checked />
+                                <span>跳过静默(&gt;5s)</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="replay-bottom-split">
+                        <div class="json-box">
+                            <div class="json-box-title">Console 日志提取 (rrweb/console@1)</div>
+                            <ul id="replay-console-list" class="replay-console-list"></ul>
+                        </div>
+                        <div class="json-box">
+                            <div class="json-box-title">解压后的 JSONL 分块样本 ([windowId, event])</div>
+                            <pre id="replay-jsonl-sample"></pre>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tab 6: GCP Cloud Config & Lightweight Test -->
+                <div id="tab-cloud" class="tab-panel">
+                    <div class="cloud-layout">
+                        <div class="cloud-status-bar">
+                            <span id="cloud-auth-badge" class="badge badge-info">鉴权: 未初始化</span>
+                            <span id="cloud-pending-badge" class="badge badge-info">待刷盘事件: 0</span>
+                            <span id="cloud-flush-badge" class="badge badge-ok">上次 Flush: -</span>
+                        </div>
+
+                        <form id="cloud-config-form" class="cloud-config-grid">
+                            <label class="cloud-field checkbox-label">
+                                <input type="checkbox" id="cfg-cloud-enabled" />
+                                <span>启用云端同步 (GCS + BigQuery)</span>
+                            </label>
+                            <label class="cloud-field checkbox-label">
+                                <input type="checkbox" id="cfg-cloud-autoflush" checked />
+                                <span>自动定时/定量 Flush</span>
+                            </label>
+                            <label class="cloud-field">
+                                <span>GCP Project ID</span>
+                                <input id="cfg-project-id" type="text" placeholder="gen-lang-client-0768696808" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>Region</span>
+                                <input id="cfg-region" type="text" placeholder="us-central1" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>GCS Bucket</span>
+                                <input id="cfg-gcs-bucket" type="text" placeholder="my-posthog-analytics-bucket" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>GCS Events Prefix</span>
+                                <input id="cfg-gcs-events-prefix" type="text" placeholder="events" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>GCS Replay Prefix</span>
+                                <input id="cfg-gcs-replay-prefix" type="text" placeholder="replays" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>BigQuery Dataset</span>
+                                <input id="cfg-bq-dataset" type="text" placeholder="posthog_analytics" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>BigQuery Table</span>
+                                <input id="cfg-bq-table" type="text" placeholder="events" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>Batch Size (条)</span>
+                                <input id="cfg-batch-size" type="number" min="1" max="5000" value="20" />
+                            </label>
+                            <label class="cloud-field">
+                                <span>Flush Interval (ms)</span>
+                                <input id="cfg-flush-interval" type="number" min="1000" max="3600000" value="30000" />
+                            </label>
+                            <div class="cloud-actions-row">
+                                <button type="submit" class="btn btn-primary">💾 保存动态配置</button>
+                                <button type="button" id="btn-cloud-test" class="btn btn-warning">🧪 运行轻量云端测试 (GCS + BQ)</button>
+                                <button type="button" id="btn-cloud-flush" class="btn btn-secondary">📤 立即 Flush 到 GCS</button>
+                                <button type="button" id="btn-cloud-bq-load" class="btn btn-secondary">📊 触发 BQ 免费批量导入</button>
+                            </div>
+                        </form>
+
+                        <div class="cloud-results-box">
+                            <div class="pane-title">云端测试与操作诊断结果</div>
+                            <ul id="cloud-test-steps" class="cloud-steps-list">
+                                <li class="cloud-step-item">点击「运行轻量云端测试」验证 OAuth2 鉴权 → GCS 写入 → BigQuery Batch Load → SQL 查询。</li>
+                            </ul>
+                            <pre id="cloud-raw-output" class="json-full" style="max-height: 170px;">{}</pre>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "posthog-web-analytics-stateless",
+  "version": "1.0.0",
+  "description": "Stateless core web analytics data extraction & normalization pipeline extracted from PostHog/posthog, with schema docs and interactive visual demo.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test test/core.test.js",
+    "demo": "node demo/server.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,643 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+    ACTIVITY_THRESHOLD_MS,
+    MouseInteractions,
+    RRWebEventSource,
+    RRWebEventType,
+    SCALE_FACTOR,
+    activeMillisecondsFromSegmentationEvents,
+    aggregateSessions,
+    buildSessionReplayBlock,
+    chainToElements,
+    classifyChannelType,
+    computeDashboardMetrics,
+    createSegmentsFromSegmentationEvents,
+    decideProcessPerson,
+    decompressReplayBlock,
+    elementsToString,
+    extractConsoleLogsFromEvents,
+    extractElements,
+    extractHeatmapEvents,
+    extractUrlAndAttributionParams,
+    hrefFrom,
+    isClick,
+    isDistinctIdIllegal,
+    isKeypress,
+    isMouseActivity,
+    lookupDomainType,
+    normalizeSessionId,
+    parseEventTimestamp,
+    personInitialAndUTMProperties,
+    processWebAnalyticsBatch,
+    processWebAnalyticsEvent,
+    stripBloatProperties,
+    toSegmentationEvent,
+    uuidFromDistinctId,
+    validateEventMetadata,
+    validateEventProperties,
+} from '../src/index.js'
+import { createDemoServer } from '../demo/server.js'
+
+test('timestamp: clock skew adjustment, offset override, and 23h future clamp', () => {
+    const now = new Date('2026-12-03T12:00:00.000Z')
+
+    // Client clock is 10s ahead -> corrected timestamp moves back 10s
+    const skewRes = parseEventTimestamp({
+        timestamp: '2026-12-03T11:00:00.000Z',
+        sent_at: '2026-12-03T12:00:10.000Z',
+        now,
+    })
+    assert.equal(skewRes.source, 'sent_at_skew')
+    assert.equal(skewRes.clockSkewMs, 10000)
+    assert.equal(skewRes.timestamp, '2026-12-03T10:59:50.000Z')
+
+    // Offset overrides timestamp
+    const offsetRes = parseEventTimestamp({
+        timestamp: '2026-12-03T11:00:00.000Z',
+        offset: 5000,
+        now,
+    })
+    assert.equal(offsetRes.source, 'offset')
+    assert.equal(offsetRes.timestamp, '2026-12-03T11:59:55.000Z')
+
+    // Future > 23h clamps to now
+    const futureRes = parseEventTimestamp({
+        timestamp: '2026-12-05T12:00:00.000Z',
+        now,
+    })
+    assert.equal(futureRes.clampedFuture, true)
+    assert.equal(futureRes.timestamp, now.toISOString())
+
+    // Unparseable timestamp falls back to now with warning
+    const invalidRes = parseEventTimestamp({
+        timestamp: 'not-a-valid-date',
+        now,
+    })
+    assert.equal(invalidRes.source, 'now_fallback')
+    assert.equal(invalidRes.warnings.length, 1)
+})
+
+test('validation: illegal distinct_id, processPerson decision, metadata, and UUIDv5', () => {
+    assert.equal(isDistinctIdIllegal('anonymous'), true)
+    assert.equal(isDistinctIdIllegal('"NaN"'), true)
+    assert.equal(isDistinctIdIllegal('$posthog_cookieless'), true)
+    assert.equal(isDistinctIdIllegal('user_12345'), false)
+
+    assert.equal(normalizeSessionId('0193A1B2-C3D4-7E5F-8A9B-0123456789AB'), '0193a1b2-c3d4-7e5f-8a9b-0123456789ab')
+
+    assert.deepEqual(decideProcessPerson({ properties: { $process_person_profile: false } }, {}), {
+        processPerson: false,
+        reason: 'property',
+    })
+    assert.deepEqual(
+        decideProcessPerson({ properties: { $process_person_profile: true } }, { force_disable_person_processing: true }),
+        { processPerson: false, reason: 'header' }
+    )
+
+    assert.equal(validateEventMetadata({ event: '$pageview', distinct_id: 'a'.repeat(401) }).ok, false)
+    assert.equal(
+        validateEventProperties({
+            event: '$groupidentify',
+            distinct_id: 'u1',
+            properties: { $group_key: 'k'.repeat(401), $group_type: 'company' },
+        }).ok,
+        false
+    )
+
+    // Deterministic UUIDv5
+    const id1 = uuidFromDistinctId(1, 'user_42')
+    const id2 = uuidFromDistinctId(1, 'user_42')
+    const id3 = uuidFromDistinctId(2, 'user_42')
+    assert.equal(id1, id2)
+    assert.notEqual(id1, id3)
+    assert.match(id1, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+})
+
+test('elements-chain: extract, serialize, and round-trip parse with escaping & Tailwind colons', () => {
+    const rawElements = [
+        {
+            tag_name: 'button',
+            $el_text: 'Say "Hi"; Now',
+            attr__id: 'cta-btn',
+            attr__class: 'btn hover:bg-blue-500 primary',
+            attr__href: 'https://example.com/' + 'a'.repeat(2100),
+            nth_child: 2,
+            nth_of_type: 1,
+            'attr__data-plan': 'pro',
+        },
+        {
+            tag_name: 'div',
+            attr__class: 'hero-box',
+            nth_child: 1,
+            nth_of_type: 1,
+        },
+    ]
+
+    const extracted = extractElements(rawElements)
+    assert.equal(extracted[0].href.length, 2048)
+
+    const chain = elementsToString(extracted)
+    assert.ok(chain.includes('button.btn.hover:bg-blue-500.primary:'))
+    assert.ok(chain.includes('text="Say \\"Hi\\"; Now"'))
+
+    const parsed = chainToElements(chain)
+    assert.equal(parsed.length, 2)
+    assert.equal(parsed[0].tag_name, 'button')
+    assert.deepEqual(parsed[0].attr_class, ['btn', 'hover:bg-blue-500', 'primary'])
+    assert.equal(parsed[0].text, 'Say "Hi"; Now')
+    assert.equal(parsed[0].attr_id, 'cta-btn')
+    assert.equal(parsed[0].nth_child, 2)
+    assert.equal(parsed[0].attributes['attr__data-plan'], 'pro')
+})
+
+test('properties: bloat stripping, URL form decoding, and null-safe $set_once $initial_* promotion', () => {
+    const { properties: stripped, strippedKeys } = stripBloatProperties({
+        ph_product_tours: { big: true },
+        keep: 1,
+    })
+    assert.deepEqual(strippedKeys, ['ph_product_tours'])
+    assert.deepEqual(stripped, { keep: 1 })
+
+    const parsedUrl = extractUrlAndAttributionParams(
+        'https://demo.app/landing?utm_source=google+ads&ScCid=snap_777&gclid=g_123'
+    )
+    assert.equal(parsedUrl.utmAndAdParams.utm_source, 'google ads')
+    assert.equal(parsedUrl.utmAndAdParams.sccid, 'snap_777')
+    assert.equal(parsedUrl.utmAndAdParams.gclid, 'g_123')
+
+    const promoted = personInitialAndUTMProperties({
+        $os_name: 'macOS',
+        utm_source: 'newsletter',
+        gclid: null, // explicit null must land in $set, NEVER in $set_once
+    })
+    assert.equal(promoted.$set.utm_source, 'newsletter')
+    assert.equal(promoted.$set.gclid, null)
+    assert.equal(promoted.$set_once.$initial_utm_source, 'newsletter')
+    assert.equal(promoted.$set_once.$initial_os, 'macOS')
+    assert.equal('$initial_gclid' in promoted.$set_once, false)
+    assert.equal('$os_name' in promoted.$set, false)
+})
+
+test('heatmap: SCALE_FACTOR=16 scaling and $prev_pageview_max_scroll synthesis', () => {
+    const res = extractHeatmapEvents({
+        teamId: 1,
+        timestamp: '2026-12-03T12:00:00.000Z',
+        distinctId: 'user_abc',
+        properties: {
+            $viewport_width: 1280,
+            $viewport_height: 800,
+            $session_id: '0193a1b2-c3d4-7e5f-8a9b-0123456789ab',
+            $current_url: 'https://demo.app/pricing',
+            $prev_pageview_pathname: '/docs',
+            $prev_pageview_max_scroll: 1600,
+            $heatmap_data: {
+                'https://demo.app/pricing': [{ x: 320, y: 160, target_fixed: false, type: 'click' }],
+            },
+        },
+    })
+    assert.equal(res.status, 'ok')
+    assert.equal(res.heatmapEvents.length, 2)
+    assert.equal(res.heatmapEvents[0].scale_factor, SCALE_FACTOR)
+    assert.equal(res.heatmapEvents[0].x, 20)
+    assert.equal(res.heatmapEvents[0].y, 10)
+    assert.equal(res.heatmapEvents[1].type, 'scrolldepth')
+    assert.equal(res.heatmapEvents[1].current_url, 'https://demo.app/docs')
+    assert.equal(res.heatmapEvents[1].y, 100)
+})
+
+test('channel-type: official 1559 definitions classify Direct, Paid Search, AI, Paid Social, Email, Organic Search', () => {
+    assert.equal(classifyChannelType({ referringDomain: '$direct' }).channelType, 'Direct')
+    assert.equal(
+        classifyChannelType({ source: 'google', medium: 'cpc', referringDomain: 'www.google.com', hasGclid: true })
+            .channelType,
+        'Paid Search'
+    )
+    assert.equal(
+        classifyChannelType({ source: 'chatgpt.com', referringDomain: 'chat.openai.com' }).channelType,
+        'AI'
+    )
+    assert.equal(lookupDomainType('chat.openai.com'), 'AI')
+    assert.equal(
+        classifyChannelType({ referringDomain: 'm.facebook.com', hasFbclid: true }).channelType,
+        'Organic Social'
+    )
+    assert.equal(
+        classifyChannelType({ medium: 'paid_social', referringDomain: 'm.facebook.com', hasFbclid: true }).channelType,
+        'Paid Social'
+    )
+    assert.equal(
+        classifyChannelType({ source: 'digest', medium: 'email', referringDomain: '$direct' }).channelType,
+        'Email'
+    )
+    assert.equal(classifyChannelType({ referringDomain: 'www.google.com' }).channelType, 'Organic Search')
+})
+
+test('pipeline & session-aggregator: non-mutating processing, bounce rate, and PV-priority entry/exit', () => {
+    const rawInput = {
+        uuid: '11111111-1111-4111-8111-111111111111',
+        event: '$pageview',
+        distinct_id: 'u_99',
+        timestamp: '2026-12-03T10:00:00.000Z',
+        ip: '203.0.113.5',
+        properties: {
+            $current_url: 'https://demo.cloudnote.app/?utm_source=google&utm_medium=cpc&gclid=gc_1',
+            $referrer: 'https://www.google.com/',
+            $session_id: '0193A1B2-C3D4-7E5F-8A9B-0123456789AB',
+            $viewport_width: 1200,
+            $viewport_height: 800,
+            ph_product_tours: { huge: true },
+        },
+    }
+    const snapshotBefore = JSON.stringify(rawInput)
+
+    // 1. Single PV < 10s with no autocapture -> $is_bounce === true
+    const singleBatch = processWebAnalyticsBatch([rawInput], { anonymizeIps: true, now: '2026-12-03T10:00:02.000Z' })
+    assert.equal(JSON.stringify(rawInput), snapshotBefore, 'rawInput must not be mutated')
+    assert.equal(singleBatch.events[0].properties.$ip, undefined)
+    assert.equal(singleBatch.results[0].meta.strippedBloatKeys[0], 'ph_product_tours')
+    assert.equal(singleBatch.sessions[0].$channel_type, 'Paid Search')
+    assert.equal(singleBatch.sessions[0].$is_bounce, true)
+
+    // 2. Add autocapture click -> $is_bounce becomes false
+    const clickEvt = {
+        uuid: '22222222-2222-4222-8222-222222222222',
+        event: '$autocapture',
+        distinct_id: 'u_99',
+        timestamp: '2026-12-03T10:00:03.000Z',
+        properties: {
+            $current_url: 'https://demo.cloudnote.app/',
+            $session_id: '0193a1b2-c3d4-7e5f-8a9b-0123456789ab',
+            $elements: [{ tag_name: 'button', $el_text: 'Start', nth_child: 1, nth_of_type: 1 }],
+        },
+    }
+    const twoBatch = processWebAnalyticsBatch([rawInput, clickEvt])
+    assert.equal(twoBatch.sessions[0].$is_bounce, false)
+    assert.equal(twoBatch.sessions[0].$session_duration, 3)
+    assert.ok(twoBatch.events[1].elements_chain.startsWith('button:'))
+})
+
+test('demo server HTTP API: capture, state, and reset round-trip', async () => {
+    const server = createDemoServer()
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        const capRes = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$pageview',
+                        distinct_id: 'http_user_1',
+                        properties: {
+                            $current_url: 'https://demo.cloudnote.app/?utm_source=chatgpt.com',
+                            $referrer: 'https://chat.openai.com/',
+                            $session_id: '0193a1b2-c3d4-7e5f-8a9b-0123456789cd',
+                        },
+                    },
+                ],
+            }),
+        })
+        assert.equal(capRes.status, 200)
+        const capData = await capRes.json()
+        assert.equal(capData.ok, true)
+        assert.equal(capData.sessions.length, 1)
+        assert.equal(capData.sessions[0].$channel_type, 'AI')
+
+        const stateRes = await fetch(`${baseUrl}/api/state`)
+        const stateData = await stateRes.json()
+        assert.equal(stateData.records.length, 1)
+
+        const resetRes = await fetch(`${baseUrl}/api/reset`, { method: 'POST' })
+        const resetData = await resetRes.json()
+        assert.equal(resetData.records.length, 0)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('session-replay: rrweb event helpers, segmentation (5s threshold), console logs, and Brotli round-trip', () => {
+    const t0 = 1_764_740_000_000
+    const metaEvt = { type: RRWebEventType.Meta, timestamp: t0, data: { href: 'https://demo.app/' } }
+    const jsonLdEvt = {
+        type: RRWebEventType.Custom,
+        timestamp: t0 + 100,
+        data: { tag: '$json_ld', payload: { href: 'https://ignored.example/' } },
+    }
+    const clickEvt = {
+        type: RRWebEventType.IncrementalSnapshot,
+        timestamp: t0 + 1000,
+        data: { source: RRWebEventSource.MouseInteraction, type: MouseInteractions.Click, x: 120, y: 240 },
+    }
+    const inputEvt = {
+        type: RRWebEventType.IncrementalSnapshot,
+        timestamp: t0 + 3000,
+        data: { source: RRWebEventSource.Input, text: 'hello' },
+    }
+    // > 5000ms gap creates inactive gap, then new active segment
+    const lateMoveEvt = {
+        type: RRWebEventType.IncrementalSnapshot,
+        timestamp: t0 + 3000 + ACTIVITY_THRESHOLD_MS + 2000,
+        data: { source: RRWebEventSource.MouseMove, positions: [{ x: 10, y: 20 }] },
+    }
+    const consoleErrEvt = {
+        type: RRWebEventType.Plugin,
+        timestamp: t0 + 3200,
+        data: { plugin: 'rrweb/console@1', payload: { level: 'error', payload: ['API', { code: 500 }] } },
+    }
+
+    assert.equal(hrefFrom(metaEvt), 'https://demo.app/')
+    assert.equal(hrefFrom(jsonLdEvt), undefined)
+    assert.equal(isClick(clickEvt), true)
+    assert.equal(isKeypress(inputEvt), true)
+    assert.equal(isMouseActivity(lateMoveEvt), true)
+
+    const segEvents = [metaEvt, clickEvt, inputEvt, lateMoveEvt].map(toSegmentationEvent)
+    const segments = createSegmentsFromSegmentationEvents(segEvents)
+    assert.equal(segments.filter((s) => s.isActive).length, 2)
+    // First active segment: t0+1000 .. t0+3000 = 2000ms; second active segment: single event = 1ms
+    assert.equal(activeMillisecondsFromSegmentationEvents(segEvents), 2001)
+
+    const consoleRes = extractConsoleLogsFromEvents([consoleErrEvt], { sessionId: 's1' })
+    assert.equal(consoleRes.consoleErrorCount, 1)
+    assert.equal(consoleRes.logs[0].message, 'API {"code":500}')
+
+    const block = buildSessionReplayBlock('0193A1B2-C3D4-7E5F-8A9B-0123456789AB', [
+        {
+            event: '$snapshot',
+            distinct_id: 'u_replay_1',
+            properties: {
+                $session_id: '0193A1B2-C3D4-7E5F-8A9B-0123456789AB',
+                $window_id: 'win_1',
+                $snapshot_data: [metaEvt, jsonLdEvt, clickEvt, inputEvt, consoleErrEvt, lateMoveEvt],
+            },
+        },
+    ])
+
+    assert.equal(block.metadata.session_id, '0193a1b2-c3d4-7e5f-8a9b-0123456789ab')
+    assert.equal(block.metadata.click_count, 1)
+    assert.equal(block.metadata.keypress_count, 1)
+    assert.equal(block.metadata.mouse_activity_count, 2)
+    assert.equal(block.metadata.console_error_count, 1)
+    assert.deepEqual(block.metadata.urls, ['https://demo.app/'])
+    assert.equal(block.metadata.codec, 'brotli')
+    assert.ok(block.metadata.compressed_bytes > 0)
+
+    const restored = decompressReplayBlock(block.blockBuffer)
+    assert.equal(restored.length, 6)
+    assert.equal(restored[0][0], 'win_1')
+    assert.equal(restored[0][1].type, RRWebEventType.Meta)
+})
+
+test('demo server HTTP API: replay capture, list recordings, and Brotli decompression round-trip', async () => {
+    const server = createDemoServer()
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        const sid = '0193a1b2-c3d4-7e5f-8a9b-0123456789ef'
+        const capRes = await fetch(`${baseUrl}/api/replay/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$snapshot',
+                        distinct_id: 'replay_user',
+                        properties: {
+                            $session_id: sid,
+                            $window_id: 'w_1',
+                            $snapshot_data: [
+                                { type: 4, timestamp: 1764740000000, data: { href: 'https://demo.cloudnote.app/', width: 500, height: 400 } },
+                                { type: 2, timestamp: 1764740000100, data: { html: '<button>Go</button>', scrollTop: 0 } },
+                                { type: 3, timestamp: 1764740001200, data: { source: 2, type: 2, x: 50, y: 60 } },
+                                { type: 6, timestamp: 1764740001500, data: { plugin: 'rrweb/console@1', payload: { level: 'warn', payload: ['hello warn'] } } },
+                            ],
+                        },
+                    },
+                ],
+            }),
+        })
+        assert.equal(capRes.status, 200)
+        const capData = await capRes.json()
+        assert.equal(capData.recordings.length, 1)
+        assert.equal(capData.recordings[0].click_count, 1)
+        assert.equal(capData.recordings[0].console_warn_count, 1)
+
+        const listRes = await fetch(`${baseUrl}/api/replay/recordings`)
+        const listData = await listRes.json()
+        assert.equal(listData.recordings.length, 1)
+
+        const detailRes = await fetch(`${baseUrl}/api/replay/recordings/${sid}`)
+        assert.equal(detailRes.status, 200)
+        const detailData = await detailRes.json()
+        assert.equal(detailData.events.length, 4)
+        assert.equal(detailData.consoleLogs.length, 1)
+
+        const resetRes = await fetch(`${baseUrl}/api/reset`, { method: 'POST' })
+        const resetData = await resetRes.json()
+        assert.equal(resetData.recordings.length, 0)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('dashboard-metrics: overview, funnel, web vitals, replay summary, and channel filtering', () => {
+    const batch = processWebAnalyticsBatch([
+        {
+            event: '$pageview',
+            distinct_id: 'u1',
+            timestamp: '2026-12-03T10:00:00.000Z',
+            properties: {
+                $current_url: 'https://demo.cloudnote.app/?utm_source=chatgpt.com',
+                $referrer: 'https://chat.openai.com/',
+                $session_id: '0193a1b2-0001-7000-8000-000000000001',
+                $browser: 'Chrome',
+                $os: 'macOS',
+                $device_type: 'Desktop',
+            },
+        },
+        {
+            event: '$pageview',
+            distinct_id: 'u1',
+            timestamp: '2026-12-03T10:00:05.000Z',
+            properties: {
+                $current_url: 'https://demo.cloudnote.app/signup',
+                $session_id: '0193a1b2-0001-7000-8000-000000000001',
+            },
+        },
+        {
+            event: 'signup_completed',
+            distinct_id: 'u1',
+            timestamp: '2026-12-03T10:00:08.000Z',
+            properties: {
+                $current_url: 'https://demo.cloudnote.app/signup',
+                $session_id: '0193a1b2-0001-7000-8000-000000000001',
+            },
+        },
+        {
+            event: '$web_vitals',
+            distinct_id: 'u1',
+            timestamp: '2026-12-03T10:00:09.000Z',
+            properties: {
+                $session_id: '0193a1b2-0001-7000-8000-000000000001',
+                $web_vitals_LCP_value: 1200,
+                $web_vitals_FCP_value: 500,
+                $web_vitals_INP_value: 40,
+                $web_vitals_CLS_value: 0.02,
+            },
+        },
+        {
+            event: '$pageview',
+            distinct_id: 'u2',
+            timestamp: '2026-12-03T10:01:00.000Z',
+            properties: {
+                $current_url: 'https://demo.cloudnote.app/',
+                $referring_domain: '$direct',
+                $session_id: '0193a1b2-0002-7000-8000-000000000002',
+                $browser: 'Safari',
+                $os: 'iOS',
+                $device_type: 'Mobile',
+            },
+        },
+    ])
+
+    const allMetrics = computeDashboardMetrics({
+        events: batch.events,
+        sessions: batch.sessions,
+        heatmapEvents: batch.heatmapEvents,
+        recordings: [
+            {
+                session_id: '0193a1b2-0001-7000-8000-000000000001',
+                event_count: 10,
+                active_milliseconds: 3500,
+                click_count: 2,
+                keypress_count: 1,
+                console_error_count: 0,
+                console_warn_count: 1,
+                uncompressed_bytes: 1000,
+                compressed_bytes: 200,
+                compression_ratio: 0.8,
+            },
+        ],
+    })
+
+    assert.equal(allMetrics.overview.uniqueVisitors, 2)
+    assert.equal(allMetrics.overview.totalPageviews, 3)
+    assert.equal(allMetrics.overview.totalSessions, 2)
+    assert.equal(allMetrics.overview.bounceRate, 50) // 1 of 2 sessions bounced
+    assert.equal(allMetrics.funnel[0].users, 2)
+    assert.equal(allMetrics.funnel[1].users, 1)
+    assert.equal(allMetrics.funnel[2].users, 1)
+    assert.equal(allMetrics.webVitals.LCP.rating, 'good')
+    assert.equal(allMetrics.replaySummary.recordingCount, 1)
+    assert.equal(allMetrics.recordings.length, 1)
+    assert.equal(allMetrics.recordings[0].channel_type, 'AI')
+    assert.deepEqual(allMetrics.availableChannels, ['AI', 'Direct'])
+
+    const aiOnly = computeDashboardMetrics(
+        {
+            events: batch.events,
+            sessions: batch.sessions,
+            recordings: [
+                { session_id: '0193a1b2-0001-7000-8000-000000000001', event_count: 10 },
+            ],
+        },
+        { channelFilter: 'AI' }
+    )
+    assert.equal(aiOnly.overview.totalSessions, 1)
+    assert.equal(aiOnly.overview.bounceRate, 0)
+    assert.equal(aiOnly.recordings.length, 1)
+    assert.deepEqual(aiOnly.availableChannels, ['AI', 'Direct'])
+})
+
+test('demo server HTTP API: seed demo data, /api/dashboard filtering, and /dashboard HTML', async () => {
+    const server = createDemoServer()
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        const htmlRes = await fetch(`${baseUrl}/dashboard`)
+        assert.equal(htmlRes.status, 200)
+        const html = await htmlRes.text()
+        assert.ok(html.includes('PostHog Web Analytics Dashboard'))
+        assert.ok(html.includes('dash-replay-section'))
+
+        const seedRes = await fetch(`${baseUrl}/api/demo/seed`, { method: 'POST' })
+        assert.equal(seedRes.status, 200)
+        const seedData = await seedRes.json()
+        assert.equal(seedData.ok, true)
+        assert.equal(seedData.seededSessions, 8)
+        assert.ok(seedData.metrics.overview.totalSessions >= 8)
+        assert.equal(seedData.metrics.replaySummary.recordingCount, 3)
+        assert.equal(seedData.metrics.recordings.length, 3)
+
+        const dashAiRes = await fetch(`${baseUrl}/api/dashboard?channel=AI`)
+        assert.equal(dashAiRes.status, 200)
+        const dashAiData = await dashAiRes.json()
+        assert.equal(dashAiData.metrics.channelFilter, 'AI')
+        assert.equal(dashAiData.metrics.overview.totalSessions, 2)
+        assert.equal(dashAiData.metrics.recordings.length, 2)
+
+        const dashPaidRes = await fetch(`${baseUrl}/api/dashboard?channel=${encodeURIComponent('Paid Search')}`)
+        assert.equal(dashPaidRes.status, 200)
+        const dashPaidData = await dashPaidRes.json()
+        assert.equal(dashPaidData.metrics.recordings.length, 1)
+        assert.equal(dashPaidData.metrics.recordings[0].distinct_id, 'seed_user_1')
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('demo server HTTP API: dynamic GCP cloud config update and status', async () => {
+    const server = createDemoServer()
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        const statusRes = await fetch(`${baseUrl}/api/cloud/status`)
+        assert.equal(statusRes.status, 200)
+        const initial = await statusRes.json()
+        assert.equal(initial.ok, true)
+        assert.equal(typeof initial.config.projectId, 'string')
+
+        const updateRes = await fetch(`${baseUrl}/api/cloud/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                enabled: true,
+                gcsBucket: 'gs://test-bucket-demo/',
+                bqDataset: 'custom_ds',
+                flushBatchSize: 50,
+            }),
+        })
+        assert.equal(updateRes.status, 200)
+        const updated = await updateRes.json()
+        assert.equal(updated.config.enabled, true)
+        assert.equal(updated.config.gcsBucket, 'test-bucket-demo')
+        assert.equal(updated.config.bqDataset, 'custom_ds')
+        assert.equal(updated.config.flushBatchSize, 50)
+
+        // Capturing an event while enabled queues it in pendingEventCount
+        await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                event: '$pageview',
+                distinct_id: 'cloud_cfg_user',
+                properties: { $current_url: 'https://demo.cloudnote.app/' },
+            }),
+        })
+        const afterCap = await (await fetch(`${baseUrl}/api/cloud/status`)).json()
+        assert.equal(afterCap.runtime.pendingEventCount, 1)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
