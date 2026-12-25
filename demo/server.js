@@ -13,6 +13,11 @@ import {
 } from '../src/index.js'
 import { createGcpCloudManager } from './gcp-cloud.js'
 import {
+    fetchCfAuthSettings,
+    normalizeOrigin,
+    verifyCfAuthAccessToken,
+} from './cf-auth.js'
+import {
     applySecurityHeaders,
     createRateLimiter,
     extractBearerOrHeaderToken,
@@ -71,6 +76,26 @@ function readJsonBody(req) {
 export function createDemoServer(options = {}) {
     const adminToken = (options.adminToken ?? process.env.ADMIN_TOKEN ?? '').trim()
     const ingestApiKey = (options.ingestApiKey ?? process.env.INGEST_API_KEY ?? '').trim()
+    const cfAuthUrl = (options.cfAuthUrl ?? process.env.CF_AUTH_URL ?? '').trim().replace(/\/+$/, '')
+    const cfAuthJwtIssuer = (options.cfAuthJwtIssuer ?? process.env.CF_AUTH_JWT_ISSUER ?? 'cf-d1-auth').trim()
+    const cfAuthJwtSecret = (options.cfAuthJwtSecret ?? process.env.CF_AUTH_JWT_SECRET ?? '').trim()
+    const allowedAdminEmailsRaw = options.allowedAdminEmails ?? process.env.ALLOWED_ADMIN_EMAILS ?? ''
+    const allowedAdminEmails = (
+        Array.isArray(allowedAdminEmailsRaw)
+            ? allowedAdminEmailsRaw
+            : String(allowedAdminEmailsRaw).split(',')
+    )
+        .map((s) => String(s).trim().toLowerCase())
+        .filter(Boolean)
+    const cfAuthFetcher = typeof options.cfAuthFetcher === 'function' ? options.cfAuthFetcher : undefined
+    const cfAuthOrigin = normalizeOrigin(cfAuthUrl)
+    const cfAuthEnabled = Boolean(cfAuthUrl)
+    const cfAuthCfg = {
+        cfAuthUrl,
+        jwtIssuer: cfAuthJwtIssuer,
+        jwtSecret: cfAuthJwtSecret,
+        fetcher: cfAuthFetcher,
+    }
     const rateLimitRpm = Number(options.rateLimitRpm ?? process.env.RATE_LIMIT_RPM ?? 120)
     const allowedOriginsRaw = options.allowedOrigins ?? process.env.ALLOWED_ORIGINS ?? ''
     const allowedOrigins = Array.isArray(allowedOriginsRaw)
@@ -82,22 +107,88 @@ export function createDemoServer(options = {}) {
 
     const checkRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: rateLimitRpm })
 
-    function isAdminAuthorized(req) {
-        if (!adminToken) return true
-        const token = extractBearerOrHeaderToken(req, ['x-admin-token'])
-        return safeTokenEqual(token, adminToken)
+    async function resolveAdminAuth(req) {
+        if (!adminToken && !cfAuthEnabled) {
+            return { ok: true, user: null }
+        }
+
+        const headerAdminToken = req.headers['x-admin-token']
+        if (adminToken && typeof headerAdminToken === 'string' && safeTokenEqual(headerAdminToken.trim(), adminToken)) {
+            return {
+                ok: true,
+                user: {
+                    id: 'admin-token',
+                    email: 'admin-token',
+                    name: 'Admin Token',
+                    avatarUrl: null,
+                    authMethod: 'admin-token',
+                },
+            }
+        }
+
+        const authHeader = req.headers.authorization
+        const bearer =
+            typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+                ? authHeader.slice(7).trim()
+                : ''
+
+        if (adminToken && bearer && safeTokenEqual(bearer, adminToken)) {
+            return {
+                ok: true,
+                user: {
+                    id: 'admin-token',
+                    email: 'admin-token',
+                    name: 'Admin Token',
+                    avatarUrl: null,
+                    authMethod: 'admin-token',
+                },
+            }
+        }
+
+        if (cfAuthEnabled && bearer) {
+            try {
+                const user = await verifyCfAuthAccessToken(bearer, cfAuthCfg)
+                if (allowedAdminEmails.length > 0 && !allowedAdminEmails.includes(user.email)) {
+                    return {
+                        ok: false,
+                        status: 403,
+                        forbidden: true,
+                        user,
+                        error: `该账号（${user.email}）不在 PostHog Dashboard 允许访问名单中。`,
+                    }
+                }
+                return { ok: true, user }
+            } catch (err) {
+                return {
+                    ok: false,
+                    status: 401,
+                    error: err instanceof Error ? err.message : 'CF Auth token verification failed',
+                }
+            }
+        }
+
+        return {
+            ok: false,
+            status: 401,
+            error: cfAuthEnabled
+                ? 'Unauthorized: please sign in with Google (CF Auth).'
+                : 'Unauthorized: missing or invalid X-Admin-Token / Bearer token',
+        }
     }
 
-    function requireAdminAuth(req, res) {
-        if (isAdminAuthorized(req)) return true
-        sendJson(res, 401, {
+    async function requireAdminAuth(req, res) {
+        const auth = await resolveAdminAuth(req)
+        if (auth.ok) return true
+        sendJson(res, auth.status || 401, {
             ok: false,
-            error: 'Unauthorized: missing or invalid X-Admin-Token / Bearer token',
+            forbidden: Boolean(auth.forbidden),
+            user: auth.user || null,
+            error: auth.error || 'Unauthorized',
         })
         return false
     }
 
-    function requireIngestAuth(req, res, body) {
+    async function requireIngestAuth(req, res, body) {
         if (!ingestApiKey) return true
         const headerKey = extractBearerOrHeaderToken(req, ['x-api-key'])
         const bodyKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
@@ -105,8 +196,9 @@ export function createDemoServer(options = {}) {
             return true
         }
         // Allow authenticated admin UI sessions to test capture in the sandbox
-        if (adminToken && isAdminAuthorized(req)) {
-            return true
+        if (adminToken || cfAuthEnabled) {
+            const adminAuth = await resolveAdminAuth(req)
+            if (adminAuth.ok) return true
         }
         sendJson(res, 401, {
             ok: false,
@@ -257,7 +349,7 @@ export function createDemoServer(options = {}) {
     }
 
     const server = createServer(async (req, res) => {
-        applySecurityHeaders(res)
+        applySecurityHeaders(res, { cfAuthOrigin })
         try {
             const url = new URL(req.url || '/', 'http://127.0.0.1')
             const pathname = url.pathname
@@ -280,18 +372,29 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'GET' && pathname === '/api/auth/status') {
+                const [auth, settings] = await Promise.all([
+                    resolveAdminAuth(req),
+                    cfAuthEnabled ? fetchCfAuthSettings(cfAuthCfg) : Promise.resolve(null),
+                ])
                 sendJson(res, 200, {
                     ok: true,
-                    authRequired: Boolean(adminToken),
+                    authRequired: Boolean(adminToken || cfAuthEnabled),
+                    authMode: cfAuthEnabled ? 'cf-d1-auth' : 'admin-token',
+                    cfAuthUrl: cfAuthEnabled ? cfAuthUrl : null,
+                    googleEnabled: settings ? settings.googleEnabled : false,
+                    googleRedirectUri: settings ? settings.googleRedirectUri : '',
                     ingestKeyRequired: Boolean(ingestApiKey),
-                    authenticated: isAdminAuthorized(req),
+                    authenticated: auth.ok,
+                    forbidden: Boolean(auth.forbidden),
+                    user: auth.user || null,
+                    error: auth.ok ? null : auth.error || null,
                 })
                 return
             }
 
             if (req.method === 'POST' && pathname === '/api/capture') {
                 const body = await readJsonBody(req)
-                if (!requireIngestAuth(req, res, body)) return
+                if (!(await requireIngestAuth(req, res, body))) return
                 const now = new Date()
 
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
@@ -319,7 +422,7 @@ export function createDemoServer(options = {}) {
 
             if (req.method === 'POST' && pathname === '/api/replay/capture') {
                 const body = await readJsonBody(req)
-                if (!requireIngestAuth(req, res, body)) return
+                if (!(await requireIngestAuth(req, res, body))) return
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
                 ingestReplaySnapshots(rawBatch)
 
@@ -331,7 +434,7 @@ export function createDemoServer(options = {}) {
                 return
             }
 
-            if (pathname.startsWith('/api/') && !requireAdminAuth(req, res)) {
+            if (pathname.startsWith('/api/') && !(await requireAdminAuth(req, res))) {
                 return
             }
 

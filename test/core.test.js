@@ -721,3 +721,145 @@ test('demo server security: admin auth, ingest API key, security headers, and ra
         await new Promise((resolve) => server.close(resolve))
     }
 })
+
+test('demo server security: cf-d1-auth Google login mode, allowlist RBAC, JWT validation, and CSP connect-src', async () => {
+    const { createHmac } = await import('node:crypto')
+    const jwtSecret = 'unit-test-cf-auth-secret-0123456789'
+    const issuer = 'cf-d1-auth'
+    const cfAuthUrl = 'https://cf-d1-auth.tesssuunmao.workers.dev'
+
+    function signHs256(payload, secret = jwtSecret) {
+        const enc = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url')
+        const h = enc({ alg: 'HS256', typ: 'JWT' })
+        const p = enc(payload)
+        const s = createHmac('sha256', secret).update(`${h}.${p}`, 'utf8').digest('base64url')
+        return `${h}.${p}.${s}`
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    const adminJwt = signHs256({
+        sub: 'user-admin',
+        email: 'admin@example.com',
+        iss: issuer,
+        session_id: 'sess-admin',
+        iat: nowSec,
+        exp: nowSec + 3600,
+    })
+    const outsiderJwt = signHs256({
+        sub: 'user-out',
+        email: 'outsider@example.com',
+        iss: issuer,
+        session_id: 'sess-out',
+        iat: nowSec,
+        exp: nowSec + 3600,
+    })
+    const forgedJwt = signHs256(
+        {
+            sub: 'user-admin',
+            email: 'admin@example.com',
+            iss: issuer,
+            session_id: 'sess-bad',
+            iat: nowSec,
+            exp: nowSec + 3600,
+        },
+        'wrong-secret-01234567890123456789'
+    )
+
+    const mockFetcher = async (url, init) => {
+        if (url.endsWith('/auth/v1/settings')) {
+            return new Response(
+                JSON.stringify({
+                    external: { email: true, google: true },
+                    google_oauth_redirect_uri: `${cfAuthUrl}/auth/v1/callback`,
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+        }
+        if (url.endsWith('/auth/v1/user')) {
+            const auth = init?.headers?.Authorization || ''
+            if (auth === `Bearer ${adminJwt}`) {
+                return new Response(
+                    JSON.stringify({
+                        user: {
+                            id: 'user-admin',
+                            email: 'admin@example.com',
+                            email_confirmed_at: '2026-12-01T00:00:00Z',
+                            user_metadata: { full_name: 'Admin User', avatar_url: 'https://lh3.googleusercontent.com/a/test' },
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } }
+                )
+            }
+            if (auth === `Bearer ${outsiderJwt}`) {
+                return new Response(
+                    JSON.stringify({
+                        user: {
+                            id: 'user-out',
+                            email: 'outsider@example.com',
+                            email_confirmed_at: '2026-12-01T00:00:00Z',
+                        },
+                    }),
+                    { status: 200, headers: { 'Content-Type': 'application/json' } }
+                )
+            }
+            return new Response(JSON.stringify({ message: 'revoked' }), { status: 401 })
+        }
+        return new Response('not found', { status: 404 })
+    }
+
+    const server = createDemoServer({
+        adminToken: 'legacy-admin-token',
+        ingestApiKey: 'ingest-key-123',
+        cfAuthUrl,
+        cfAuthJwtIssuer: issuer,
+        cfAuthJwtSecret: jwtSecret,
+        allowedAdminEmails: ['admin@example.com'],
+        cfAuthFetcher: mockFetcher,
+        rateLimitRpm: 100,
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        // 1. Auth status advertises cf-d1-auth mode, Google status, and updated CSP
+        const statusRes = await fetch(`${baseUrl}/api/auth/status`)
+        assert.equal(statusRes.status, 200)
+        const csp = statusRes.headers.get('content-security-policy') || ''
+        assert.ok(csp.includes(`connect-src 'self' ${cfAuthUrl}`))
+        assert.ok(csp.includes('https://*.googleusercontent.com'))
+        const statusJson = await statusRes.json()
+        assert.equal(statusJson.authMode, 'cf-d1-auth')
+        assert.equal(statusJson.googleEnabled, true)
+        assert.equal(statusJson.authenticated, false)
+
+        // 2. Unauth / forged JWT -> 401
+        assert.equal((await fetch(`${baseUrl}/api/dashboard`)).status, 401)
+        assert.equal(
+            (await fetch(`${baseUrl}/api/dashboard`, { headers: { Authorization: `Bearer ${forgedJwt}` } })).status,
+            401
+        )
+
+        // 3. Valid JWT not in allowlist -> 403
+        const outsiderRes = await fetch(`${baseUrl}/api/dashboard`, {
+            headers: { Authorization: `Bearer ${outsiderJwt}` },
+        })
+        assert.equal(outsiderRes.status, 403)
+        const outsiderJson = await outsiderRes.json()
+        assert.equal(outsiderJson.forbidden, true)
+
+        // 4. Valid allowlisted JWT -> 200
+        const adminRes = await fetch(`${baseUrl}/api/dashboard`, {
+            headers: { Authorization: `Bearer ${adminJwt}` },
+        })
+        assert.equal(adminRes.status, 200)
+
+        // 5. Legacy X-Admin-Token continues working for automation
+        const legacyRes = await fetch(`${baseUrl}/api/dashboard`, {
+            headers: { 'X-Admin-Token': 'legacy-admin-token' },
+        })
+        assert.equal(legacyRes.status, 200)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})

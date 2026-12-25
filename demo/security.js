@@ -33,13 +33,17 @@ export function getClientIp(req) {
     return req.socket?.remoteAddress || '127.0.0.1'
 }
 
-export function applySecurityHeaders(res) {
+export function applySecurityHeaders(res, { cfAuthOrigin = '' } = {}) {
+    const connectSrc = ["'self'"]
+    if (cfAuthOrigin) {
+        connectSrc.push(cfAuthOrigin)
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff')
     res.setHeader('X-Frame-Options', 'SAMEORIGIN')
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
     res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' blob: data:; connect-src 'self'"
+        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.googleusercontent.com; frame-src 'self' blob: data:; connect-src ${connectSrc.join(' ')}`
     )
 }
 
