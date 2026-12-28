@@ -2,6 +2,29 @@ import type { AuthStatus } from '@/types/analytics'
 
 const CF_SESSION_KEY = 'ph_cf_auth_session_v1'
 const CF_PKCE_KEY = 'ph_cf_auth_pkce_v1'
+const ACTIVE_PROJECT_KEY = 'ph_active_project_id_v1'
+
+let activeProjectId = '1'
+try {
+  const stored = localStorage.getItem(ACTIVE_PROJECT_KEY)
+  if (stored && stored.trim()) activeProjectId = stored.trim()
+} catch {
+  // ignore
+}
+
+export function getActiveProjectId(): string {
+  return activeProjectId
+}
+
+export function setActiveProjectId(projectId: string) {
+  const next = String(projectId || '1').trim() || '1'
+  activeProjectId = next
+  try {
+    localStorage.setItem(ACTIVE_PROJECT_KEY, next)
+  } catch {
+    // ignore
+  }
+}
 
 interface CfSession {
   access_token: string
@@ -311,6 +334,9 @@ export async function bootstrapAuth(): Promise<AuthStatus> {
 
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers || {})
+  if (!headers.has('X-Project-Id') && activeProjectId) {
+    headers.set('X-Project-Id', activeProjectId)
+  }
   if (currentStatus.authMode === 'cf-d1-auth') {
     const token = await getFreshAccessToken()
     if (token && !headers.has('Authorization')) {

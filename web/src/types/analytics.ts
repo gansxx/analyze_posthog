@@ -339,3 +339,18 @@ export interface DemandRecord {
   created_at: string
   updated_at: string
 }
+
+export interface ProjectRecord {
+  id: string
+  name: string
+  slug: string
+  project_token: string
+  app_id: string
+  description?: string
+  created_at: string
+  updated_at: string
+  event_count?: number
+  session_count?: number
+  replay_count?: number
+  heatmap_count?: number
+}

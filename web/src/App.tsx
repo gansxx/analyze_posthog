@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { AppShell } from '@/components/AppShell'
 import { AuthGate } from '@/components/AuthGate'
@@ -9,14 +9,35 @@ import { HeatmapsPage } from '@/pages/HeatmapsPage'
 import { SurveysPage } from '@/pages/SurveysPage'
 import { UnimplementedFeaturePage } from '@/pages/UnimplementedFeaturePage'
 import { TestingMiscPage } from '@/pages/TestingMiscPage'
-import { bootstrapAuth, getAuthStatus, subscribeAuthStatus } from '@/lib/auth'
+import {
+  apiFetch,
+  bootstrapAuth,
+  getActiveProjectId,
+  getAuthStatus,
+  setActiveProjectId,
+  subscribeAuthStatus,
+} from '@/lib/auth'
 import { findNavItemByPath } from '@/lib/navigation'
-import type { AuthStatus } from '@/types/analytics'
+import type { AuthStatus, ProjectRecord } from '@/types/analytics'
 
 export function App() {
   const [authReady, setAuthReady] = useState(false)
   const [authStatus, setAuthStatus] = useState<AuthStatus>(getAuthStatus())
   const [pathname, setPathname] = useState(() => window.location.pathname || '/')
+  const [projects, setProjects] = useState<ProjectRecord[]>([])
+  const [activeProjectId, setActiveProjectIdState] = useState<string>(() => getActiveProjectId())
+
+  const loadProjects = useCallback(async () => {
+    const res = await apiFetch('/api/projects')
+    if (!res.ok) return
+    const data = await res.json()
+    const list: ProjectRecord[] = data.projects || []
+    setProjects(list)
+    if (list.length > 0 && !list.some((p) => p.id === getActiveProjectId())) {
+      setActiveProjectId(list[0].id)
+      setActiveProjectIdState(list[0].id)
+    }
+  }, [])
 
   useEffect(() => {
     const unsub = subscribeAuthStatus((next) => {
@@ -37,6 +58,41 @@ export function App() {
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
+
+  useEffect(() => {
+    if (authReady && (!authStatus.authRequired || authStatus.authenticated)) {
+      void loadProjects()
+    }
+  }, [authReady, authStatus.authRequired, authStatus.authenticated, loadProjects])
+
+  const handleSelectProject = (projectId: string) => {
+    setActiveProjectId(projectId)
+    setActiveProjectIdState(projectId)
+    void loadProjects()
+  }
+
+  const handleCreateProject = async (name: string) => {
+    const res = await apiFetch('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    })
+    if (!res.ok) return
+    const data = await res.json()
+    if (data?.project?.id) {
+      setActiveProjectId(data.project.id)
+      setActiveProjectIdState(data.project.id)
+    }
+    await loadProjects()
+  }
+
+  const handleDeleteProject = async (projectId: string) => {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' })
+    if (!res.ok) return
+    setActiveProjectId('1')
+    setActiveProjectIdState('1')
+    await loadProjects()
+  }
 
   const navigate = (nextPath: string) => {
     if (nextPath !== window.location.pathname) {
@@ -68,23 +124,33 @@ export function App() {
     }
     switch (activeItem.id) {
       case 'session-replay':
-        return <SessionReplayPage />
+        return <SessionReplayPage key={activeProjectId} />
       case 'activity':
-        return <ActivityPage />
+        return <ActivityPage key={activeProjectId} />
       case 'heatmaps':
-        return <HeatmapsPage />
+        return <HeatmapsPage key={activeProjectId} />
       case 'surveys':
-        return <SurveysPage onNavigate={navigate} />
+        return <SurveysPage key="surveys" onNavigate={navigate} />
       case 'testing':
-        return <TestingMiscPage onNavigate={navigate} />
+        return <TestingMiscPage key={activeProjectId} onNavigate={navigate} />
       case 'web-analytics':
       default:
-        return <WebAnalyticsPage onNavigate={navigate} />
+        return <WebAnalyticsPage key={activeProjectId} onNavigate={navigate} />
     }
   }
 
   return (
-    <AppShell currentPath={pathname} activeItem={activeItem} authStatus={authStatus} onNavigate={navigate}>
+    <AppShell
+      currentPath={pathname}
+      activeItem={activeItem}
+      authStatus={authStatus}
+      projects={projects}
+      activeProjectId={activeProjectId}
+      onSelectProject={handleSelectProject}
+      onCreateProject={handleCreateProject}
+      onDeleteProject={handleDeleteProject}
+      onNavigate={navigate}
+    >
       {renderPage()}
     </AppShell>
   )
