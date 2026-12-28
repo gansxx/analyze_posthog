@@ -1,0 +1,18 @@
+{
+  "name": "posthog-stateless-sdk",
+  "version": "1.0.0",
+  "description": "Lightweight zero-dependency SDK for Analyze PostHog Web Analytics, Survey Popovers, and Server-to-Server Proxy.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Analyze PostHog — SDK / Survey / MCP 接入文档站</title>
+  <link rel="stylesheet" href="/docs/styles.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark"><span></span><span></span><span></span></div>
+        <div>
+          <div class="brand-title">PostHog Docs</div>
+          <div class="brand-sub">SDK · Survey · MCP</div>
+        </div>
+      </div>
+
+      <nav class="nav-group">
+        <div class="nav-label">快速指南</div>
+        <a class="nav-link active" href="#overview">1. 架构总览与入口</a>
+        <a class="nav-link" href="#sdk">2. Web Analytics SDK 接入</a>
+        <a class="nav-link" href="#proxy">3. S2S 代理与多项目隔离</a>
+        <a class="nav-link" href="#survey">4. Survey 弹窗与需求仓库</a>
+        <a class="nav-link" href="#mcp">5. MCP 被动消费协议</a>
+        <a class="nav-link" href="#skill">6. Agent Skill 导入</a>
+        <a class="nav-link" href="#cicd">7. GitHub Actions 自动部署</a>
+      </nav>
+
+      <nav class="nav-group" style="margin-top:auto;">
+        <div class="nav-label">快捷入口</div>
+        <a class="nav-link" href="/">← 返回控制台 Dashboard</a>
+        <a class="nav-link" href="/surveys">Surveys 需求仓库</a>
+        <a class="nav-link" href="/sdk/posthog-stateless-sdk.js" target="_blank">下载 SDK Bundle ↗</a>
+      </nav>
+    </aside>
+
+    <main class="content">
+      <header class="hero">
+        <span class="badge">Documentation · Zero-Dependency SDK &amp; MCP</span>
+        <h1>Analyze PostHog 接入文档站</h1>
+        <p>面向外部应用与 AI Agent 的完整集成说明：如何在项目中快速导入无状态 Web Analytics 分析、多项目隔离、PostHog 风格 Survey 需求收集弹窗，以及如何通过被动拉取模式 MCP 认领需求并向 GitHub 发起 PR。</p>
+      </header>
+
+      <section id="overview">
+        <h2>1. 架构总览与核心入口</h2>
+        <div class="card">
+          <table>
+            <thead>
+              <tr><th>组件 / 路径</th><th>鉴权方式</th><th>用途说明</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>/dashboard</code></td><td>Google OAuth / 邮箱密码 (<code>cf-d1-auth</code>)</td><td>PostHog 风格亮色分析控制台</td></tr>
+              <tr><td><code>/surveys</code></td><td>Google OAuth / 邮箱密码</td><td>Survey 问卷管理与被动需求仓库</td></tr>
+              <tr><td><code>/testing</code></td><td>Google OAuth / 邮箱密码</td><td>交互沙盒、Seed/Reset、GCP 测试与 Survey/MCP Demo</td></tr>
+              <tr><td><code>POST /api/capture</code></td><td><code>X-API-Key</code> (S2S)</td><td>采集网页分析事件，支持 <code>project_id</code> 隔离</td></tr>
+              <tr><td><code>GET /api/surveys/active</code></td><td>公开读取</td><td>供前端 SDK 拉取指定 <code>app_id</code> 的激活问卷</td></tr>
+              <tr><td><code>POST /api/surveys/responses</code></td><td><code>X-API-Key</code> (S2S)</td><td>提交用户反馈，生成 <code>pending</code> 需求并上报 <code>$survey_sent</code></td></tr>
+              <tr><td><code>POST /mcp</code></td><td><code>X-API-Key</code></td><td>Streamable HTTP JSON-RPC 2.0 MCP 端点</td></tr>
+              <tr><td><code>/sdk/posthog-stateless-sdk.js</code></td><td>公开静态资源</td><td>零依赖浏览器 + S2S 代理 ESM SDK</td></tr>
+              <tr><td><code>/docs</code></td><td>公开静态资源</td><td>本文档站</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">
+          <strong>安全原则：</strong>浏览器前端切勿直接内嵌 <code>INGEST_API_KEY</code> / <code>MCP_API_KEY</code>。生产项目请通过自己的后端接口（Cloudflare Worker / Node.js / Go / Python）转发 <code>/api/capture</code> 与 <code>/api/surveys/responses</code>。
+        </div>
+      </section>
+
+      <section id="sdk">
+        <h2>2. Web Analytics SDK 接入</h2>
+        <p>直接在前端引入线上 ESM SDK（或复制 <code>sdk/</code> 到你的仓库），指定代理地址 <code>endpoint</code>、<code>appId</code> 与 <code>projectId</code>：</p>
+        <div class="code-wrap"><pre><code>import { createAnalyticsClient } from 'https://posthog-web-analytics-154630058653.us-central1.run.app/sdk/posthog-stateless-sdk.js'
+
+const ph = createAnalyticsClient({
+  endpoint: '/api/analytics-proxy', // 你自己的后端 S2S 代理前缀
+  appId: 'my-web-app',
+  projectId: '1',                   // 多项目数据隔离 ID
+})
+
+// 自动上报 $pageview 与按钮/链接 $autocapture
+const stop = ph.startAutoTracking()
+
+// 用户识别与自定义事件
+ph.identify('user_1024', { email: 'dev@example.com', plan: 'pro' })
+ph.capture('feature_used', { feature: 'export_csv' })
+ph.captureWebVitals({ lcp: 1120, fcp: 480, inp: 45, cls: 0.02 })</code></pre></div>
+      </section>
+
+      <section id="proxy">
+        <h2>3. S2S 代理与多项目隔离</h2>
+        <p>在 Cloudflare Worker 或 Node.js 后端使用内置的 <code>createServerProxyHandler</code> 注入服务端密钥与项目 ID：</p>
+        <div class="code-wrap"><pre><code>import { createServerProxyHandler } from 'posthog-stateless-sdk'
+
+const forward = createServerProxyHandler({
+  targetBaseUrl: 'https://posthog-web-analytics-154630058653.us-central1.run.app',
+  apiKey: process.env.POSTHOG_INGEST_API_KEY,
+  projectId: '1',
+})
+
+// 路由映射示例：
+// POST /api/analytics-proxy/api/capture           -> forward(request, '/api/capture')
+// POST /api/analytics-proxy/api/replay/capture    -> forward(request, '/api/replay/capture')
+// GET  /api/analytics-proxy/api/surveys/active    -> forward(request, '/api/surveys/active')
+// POST /api/analytics-proxy/api/surveys/responses -> forward(request, '/api/surveys/responses')</code></pre></div>
+        <p>多项目隔离支持通过以下任意方式传递 <code>project_id</code>：HTTP Header <code>X-Project-Id</code>、Query 参数 <code>?project_id=2</code>，或请求体 JSON 字段 <code>project_id</code>。项目列表可通过 <code>GET/POST/PATCH/DELETE /api/projects</code> 管理。</p>
+      </section>
+
+      <section id="survey">
+        <h2>4. Survey 弹窗与需求仓库</h2>
+        <p>每条 Survey 问卷绑定一个 <code>app_id</code> 和目标 GitHub 仓库（<code>github_repo</code>，例如 <code>gansxx/analyze_posthog</code>）。用户提交问卷后，不会主动推送 Webhook，而是作为一条 <code>pending</code> 需求存入需求仓库，等待外部 Agent 自主消费。</p>
+        <div class="code-wrap"><pre><code>// 一行代码挂载 PostHog 风格右下角浮窗问卷
+await ph.mountSurveyWidget({
+  appId: 'analyze-posthog',
+  submitLabel: '提交需求到仓库',
+  onSubmitted(result) {
+    console.log('需求已入库:', result.demand.id, '目标仓库:', result.demand.github_repo)
+  },
+})
+
+// 或者使用自定义 UI 手动提交
+await ph.submitSurveyResponse({
+  app_id: 'analyze-posthog',
+  title: '支持导出 CSV 报表',
+  priority: 'high',
+  responses: [
+    { question_id: 'q_title', answer: '支持导出 CSV 报表' },
+    { question_id: 'q_detail', answer: 'Top Pages 表格右侧增加导出按钮' },
+  ],
+})</code></pre></div>
+      </section>
+
+      <section id="mcp">
+        <h2>5. MCP 被动消费协议（External Agents）</h2>
+        <p>外部 Agent 自主决定何时轮询需求仓库，通过 <strong>Streamable HTTP</strong>（<code>POST /mcp</code>）或仓库内置的 <strong>Stdio Bridge</strong>（<code>mcp/survey-mcp-server.js</code>）调用工具：</p>
+        <div class="code-wrap"><pre><code>{
+  "mcpServers": {
+    "posthog-survey-demands-http": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp",
+      "headers": {
+        "X-API-Key": "&lt;YOUR_INGEST_API_KEY&gt;"
+      }
+    },
+    "posthog-survey-demands-stdio": {
+      "command": "node",
+      "args": ["G:/Project/web_mix_project/analyze_posthog/mcp/survey-mcp-server.js"],
+      "env": {
+        "POSTHOG_BASE_URL": "https://posthog-web-analytics-154630058653.us-central1.run.app",
+        "POSTHOG_API_KEY": "&lt;YOUR_INGEST_API_KEY&gt;"
+      }
+    }
+  }
+}</code></pre></div>
+
+        <h3>被动消费状态机与 7 个 MCP 工具</h3>
+        <table>
+          <thead><tr><th>工具名</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>list_survey_apps</code></td><td>列出所有 <code>app_id → github_repo</code> 绑定与各状态需求计数</td></tr>
+            <tr><td><code>list_demands</code></td><td>按 <code>app_id</code> / <code>status</code> / <code>consumer_agent_id</code> 被动拉取需求队列</td></tr>
+            <tr><td><code>get_demand</code></td><td>查看单条需求详情、问答原文、PR 链接与审计历史</td></tr>
+            <tr><td><code>claim_demand</code></td><td>使用唯一 <code>agent_id</code> 锁定租约并获得 <code>claim_token</code> 与目标仓库</td></tr>
+            <tr><td><code>update_demand_status</code></td><td>推进状态 <code>in_progress → pr_opened → completed / rejected / failed</code> 并写入 <code>pr_url</code></td></tr>
+            <tr><td><code>release_demand</code></td><td>释放未完成需求回到 <code>pending</code> 队列</td></tr>
+            <tr><td><code>create_survey_demand</code></td><td>通过 MCP 直接录入一条需求（可用于自动化测试）</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="skill">
+        <h2>6. Agent Skill 导入（<code>my-posthog-analytics-sdk</code>）</h2>
+        <p>本仓库在 <code>.agents/skills/my-posthog-analytics-sdk/SKILL.md</code> 提供了开箱即用的 Antigravity Skill（已遵循 <code>my-</code> 本地命名规范），同时也已安装到本机全局目录 <code>~/.gemini/config/skills/my-posthog-analytics-sdk/SKILL.md</code>。</p>
+        <p>在其他项目中复用时，只需将该文件夹复制到目标仓库的 <code>.agents/skills/my-posthog-analytics-sdk/</code> 下，Agent 即可按需加载 SDK 接入、多项目隔离、Survey 挂件及 MCP 消费流程。</p>
+      </section>
+
+      <section id="cicd">
+        <h2>7. GitHub Actions 自动部署</h2>
+        <p>仓库已配置 <code>.github/workflows/deploy-cloud-run.yml</code>，通过 <strong>GCP Workload Identity Federation (OIDC)</strong> 免密钥鉴权，在以下事件触发后自动构建、跑单测并部署到 Cloud Run：</p>
+        <ul>
+          <li>推送到 <code>main</code> 分支（含 PR 合并）</li>
+          <li>推送版本标签 <code>v*</code></li>
+          <li>发布 GitHub Release</li>
+          <li>手动 <code>workflow_dispatch</code></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+  <script src="/docs/app.js"></script>
+</body>
+</html>

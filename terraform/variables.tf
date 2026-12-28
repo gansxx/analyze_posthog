@@ -103,10 +103,28 @@ variable "enable_scheduler" {
   default     = false
 }
 
-variable "admin_token" {
-  description = "Admin bearer/header token protecting dashboard, state, and cloud config/test APIs"
+variable "cf_auth_url" {
+  description = "CF D1 Auth base URL (e.g. https://cf-d1-auth.tesssuunmao.workers.dev)"
+  type        = string
+  default     = ""
+}
+
+variable "cf_auth_jwt_issuer" {
+  description = "Expected JWT issuer claim for CF D1 Auth access tokens"
+  type        = string
+  default     = "cf-d1-auth"
+}
+
+variable "cf_auth_jwt_secret" {
+  description = "Shared HS256 JWT secret used to verify CF D1 Auth access tokens"
   type        = string
   sensitive   = true
+  default     = ""
+}
+
+variable "allowed_admin_emails" {
+  description = "Comma-separated allowlist of administrator emails allowed to access the dashboard"
+  type        = string
   default     = ""
 }
 

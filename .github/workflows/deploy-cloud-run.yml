@@ -1,0 +1,84 @@
+name: Deploy to GCP Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cloud-run-deploy-posthog-web-analytics
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: gen-lang-client-0768696808
+  GCP_REGION: us-central1
+  SERVICE_NAME: posthog-web-analytics
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Build web UI, SDK, and docs site
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy source to Cloud Run
+        id: deploy
+        run: |
+          gcloud run deploy "${SERVICE_NAME}" \
+            --source . \
+            --region "${GCP_REGION}" \
+            --project "${GCP_PROJECT_ID}" \
+            --quiet
+          SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" --region "${GCP_REGION}" --project "${GCP_PROJECT_ID}" --format="value(status.url)")
+          echo "service_url=${SERVICE_URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Post-deploy smoke verification
+        run: |
+          BASE_URL="${{ steps.deploy.outputs.service_url }}"
+          echo "Verifying ${BASE_URL}..."
+          curl -sf "${BASE_URL}/api/auth/status" | grep -q '"authMode":"cf-d1-auth"'
+          curl -sf "${BASE_URL}/docs" | grep -q 'Analyze PostHog'
+          curl -sf "${BASE_URL}/sdk/posthog-stateless-sdk.js" | grep -q 'createAnalyticsClient'
+          echo "Cloud Run deployment verified cleanly."

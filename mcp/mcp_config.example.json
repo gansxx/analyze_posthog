@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "posthog-survey-demands-http": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp",
+      "headers": {
+        "X-API-Key": "<YOUR_INGEST_API_KEY>"
+      }
+    },
+    "posthog-survey-demands-stdio": {
+      "command": "node",
+      "args": ["G:/Project/web_mix_project/analyze_posthog/mcp/survey-mcp-server.js"],
+      "env": {
+        "POSTHOG_BASE_URL": "https://posthog-web-analytics-154630058653.us-central1.run.app",
+        "POSTHOG_API_KEY": "<YOUR_INGEST_API_KEY>"
+      }
+    }
+  }
+}

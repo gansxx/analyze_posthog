@@ -4,9 +4,11 @@ import { dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+    DEMAND_STATUSES,
     aggregateSessions,
     buildSessionReplayBlock,
     computeDashboardMetrics,
+    createSurveyStore,
     decompressReplayBlock,
     normalizeSnapshotPayload,
     processWebAnalyticsEvent,
@@ -35,8 +37,13 @@ const MIME_TYPES = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
     '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
     '.json': 'application/json; charset=utf-8',
+    '.map': 'application/json; charset=utf-8',
     '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.ico': 'image/x-icon',
+    '.woff2': 'font/woff2',
 }
 
 function sendJson(res, statusCode, data) {
@@ -74,8 +81,8 @@ function readJsonBody(req) {
 }
 
 export function createDemoServer(options = {}) {
-    const adminToken = (options.adminToken ?? process.env.ADMIN_TOKEN ?? '').trim()
     const ingestApiKey = (options.ingestApiKey ?? process.env.INGEST_API_KEY ?? '').trim()
+    const mcpApiKey = (options.mcpApiKey ?? process.env.MCP_API_KEY ?? '').trim()
     const cfAuthUrl = (options.cfAuthUrl ?? process.env.CF_AUTH_URL ?? '').trim().replace(/\/+$/, '')
     const cfAuthJwtIssuer = (options.cfAuthJwtIssuer ?? process.env.CF_AUTH_JWT_ISSUER ?? 'cf-d1-auth').trim()
     const cfAuthJwtSecret = (options.cfAuthJwtSecret ?? process.env.CF_AUTH_JWT_SECRET ?? '').trim()
@@ -108,22 +115,8 @@ export function createDemoServer(options = {}) {
     const checkRateLimit = createRateLimiter({ windowMs: 60_000, maxRequests: rateLimitRpm })
 
     async function resolveAdminAuth(req) {
-        if (!adminToken && !cfAuthEnabled) {
+        if (!cfAuthEnabled) {
             return { ok: true, user: null }
-        }
-
-        const headerAdminToken = req.headers['x-admin-token']
-        if (adminToken && typeof headerAdminToken === 'string' && safeTokenEqual(headerAdminToken.trim(), adminToken)) {
-            return {
-                ok: true,
-                user: {
-                    id: 'admin-token',
-                    email: 'admin-token',
-                    name: 'Admin Token',
-                    avatarUrl: null,
-                    authMethod: 'admin-token',
-                },
-            }
         }
 
         const authHeader = req.headers.authorization
@@ -132,20 +125,7 @@ export function createDemoServer(options = {}) {
                 ? authHeader.slice(7).trim()
                 : ''
 
-        if (adminToken && bearer && safeTokenEqual(bearer, adminToken)) {
-            return {
-                ok: true,
-                user: {
-                    id: 'admin-token',
-                    email: 'admin-token',
-                    name: 'Admin Token',
-                    avatarUrl: null,
-                    authMethod: 'admin-token',
-                },
-            }
-        }
-
-        if (cfAuthEnabled && bearer) {
+        if (bearer) {
             try {
                 const user = await verifyCfAuthAccessToken(bearer, cfAuthCfg)
                 if (allowedAdminEmails.length > 0 && !allowedAdminEmails.includes(user.email)) {
@@ -170,9 +150,7 @@ export function createDemoServer(options = {}) {
         return {
             ok: false,
             status: 401,
-            error: cfAuthEnabled
-                ? 'Unauthorized: please sign in with Google (CF Auth).'
-                : 'Unauthorized: missing or invalid X-Admin-Token / Bearer token',
+            error: 'Unauthorized: please sign in with Google or Email & Password (CF Auth).',
         }
     }
 
@@ -196,7 +174,7 @@ export function createDemoServer(options = {}) {
             return true
         }
         // Allow authenticated admin UI sessions to test capture in the sandbox
-        if (adminToken || cfAuthEnabled) {
+        if (cfAuthEnabled) {
             const adminAuth = await resolveAdminAuth(req)
             if (adminAuth.ok) return true
         }
@@ -205,6 +183,244 @@ export function createDemoServer(options = {}) {
             error: 'Unauthorized: missing or invalid X-API-Key / api_key',
         })
         return false
+    }
+
+    async function requireMcpOrAdminAuth(req, res) {
+        if (!cfAuthEnabled && !ingestApiKey && !mcpApiKey) {
+            return true
+        }
+        const providedKey = extractBearerOrHeaderToken(req, ['x-api-key', 'x-mcp-api-key'])
+        if (
+            (mcpApiKey && safeTokenEqual(providedKey, mcpApiKey)) ||
+            (ingestApiKey && safeTokenEqual(providedKey, ingestApiKey))
+        ) {
+            return true
+        }
+        if (cfAuthEnabled) {
+            const adminAuth = await resolveAdminAuth(req)
+            if (adminAuth.ok) return true
+            sendJson(res, adminAuth.status || 401, {
+                ok: false,
+                forbidden: Boolean(adminAuth.forbidden),
+                user: adminAuth.user || null,
+                error: adminAuth.error || 'Unauthorized',
+            })
+            return false
+        }
+        sendJson(res, 401, {
+            ok: false,
+            error: 'Unauthorized: missing or invalid X-API-Key for MCP/Survey API',
+        })
+        return false
+    }
+
+    const surveyStore = createSurveyStore(options.initialSurveyState || null)
+    let surveyStateLoadedFromGcs = Boolean(options.initialSurveyState)
+    let surveyPersistPromise = null
+    const SURVEY_STATE_OBJECT = 'surveys/state.json'
+
+    async function ensureSurveyStateLoaded() {
+        if (surveyStateLoadedFromGcs) return
+        surveyStateLoadedFromGcs = true
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        try {
+            const remote = await cloudManager.loadJsonState(SURVEY_STATE_OBJECT)
+            if (remote) {
+                surveyStore.importState(remote)
+            }
+        } catch (err) {
+            console.error('[surveys] failed to load state from GCS:', err instanceof Error ? err.message : err)
+        }
+    }
+
+    function persistSurveyStateAsync() {
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        const snapshot = surveyStore.exportState()
+        surveyPersistPromise = (surveyPersistPromise || Promise.resolve())
+            .catch(() => {})
+            .then(() => cloudManager.saveJsonState(SURVEY_STATE_OBJECT, snapshot))
+            .catch((err) => {
+                console.error('[surveys] failed to persist state to GCS:', err instanceof Error ? err.message : err)
+            })
+    }
+
+    function mapStoreErrorStatus(err) {
+        if (err?.code === 'NOT_FOUND') return 404
+        if (err?.code === 'CONFLICT') return 409
+        if (err?.code === 'FORBIDDEN') return 403
+        return 400
+    }
+
+    const MCP_TOOLS = [
+        {
+            name: 'list_survey_apps',
+            description: 'List all registered apps bound to GitHub repositories and their survey/demand queue counts.',
+            inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        },
+        {
+            name: 'list_demands',
+            description: 'Passively pull user demands stored from surveys. Filter by app_id, status, or consumer_agent_id.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    app_id: { type: 'string', description: 'Optional application ID filter (e.g. analyze-posthog)' },
+                    status: {
+                        type: 'string',
+                        enum: ['all', ...DEMAND_STATUSES],
+                        description: 'Filter by lifecycle status (default: all)',
+                    },
+                    consumer_agent_id: { type: 'string', description: 'Filter by agent that claimed the demand' },
+                    limit: { type: 'number', description: 'Max demands to return (default 50)' },
+                },
+            },
+        },
+        {
+            name: 'get_demand',
+            description: 'Fetch full details of a single demand including target github_repo, Q&A responses, PR info, and status history.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    demand_id: { type: 'string', description: 'Demand identifier (dem_...)' },
+                },
+                required: ['demand_id'],
+            },
+        },
+        {
+            name: 'claim_demand',
+            description: 'Claim a pending demand for an external agent. Returns a unique claim_token and target github_repo so the agent can open a PR.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    demand_id: { type: 'string', description: 'Demand identifier (dem_...)' },
+                    agent_id: { type: 'string', description: 'Unique identifier of the consuming agent' },
+                    agent_name: { type: 'string', description: 'Human-readable display name of the consuming agent' },
+                    lease_minutes: { type: 'number', description: 'Claim lease duration in minutes (5-1440, default 60)' },
+                },
+                required: ['demand_id', 'agent_id'],
+            },
+        },
+        {
+            name: 'update_demand_status',
+            description: 'Update demand lifecycle status (in_progress, pr_opened, completed, rejected, failed) and attach GitHub PR metadata.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    demand_id: { type: 'string' },
+                    agent_id: { type: 'string', description: 'Must match the claiming agent_id' },
+                    claim_token: { type: 'string', description: 'Optional claim_token returned by claim_demand' },
+                    status: { type: 'string', enum: DEMAND_STATUSES },
+                    pr_url: { type: 'string' },
+                    pr_number: { type: 'number' },
+                    branch_name: { type: 'string' },
+                    commit_sha: { type: 'string' },
+                    note: { type: 'string' },
+                },
+                required: ['demand_id', 'agent_id', 'status'],
+            },
+        },
+        {
+            name: 'release_demand',
+            description: 'Release a claimed demand back to pending status so another agent can consume it.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    demand_id: { type: 'string' },
+                    agent_id: { type: 'string' },
+                    reason: { type: 'string' },
+                },
+                required: ['demand_id', 'agent_id'],
+            },
+        },
+        {
+            name: 'create_survey_demand',
+            description: 'Submit a new demand directly into the Survey demand repository for a given app_id (and optional survey_id).',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    app_id: { type: 'string' },
+                    survey_id: { type: 'string' },
+                    github_repo: { type: 'string', description: 'Optional owner/repo if app_id is not yet bound' },
+                    title: { type: 'string' },
+                    summary: { type: 'string' },
+                    priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+                    tags: { type: 'array', items: { type: 'string' } },
+                    distinct_id: { type: 'string' },
+                    responses: { type: 'array', items: { type: 'object' } },
+                },
+                required: ['app_id', 'title'],
+            },
+        },
+    ]
+
+    async function executeMcpTool(name, args = {}) {
+        await ensureSurveyStateLoaded()
+        switch (name) {
+            case 'list_survey_apps':
+                return { apps: surveyStore.listApps() }
+            case 'list_demands':
+                return {
+                    demands: surveyStore.listDemands({
+                        app_id: args.app_id,
+                        status: args.status,
+                        consumer_agent_id: args.consumer_agent_id,
+                        limit: args.limit ?? 50,
+                    }),
+                }
+            case 'get_demand': {
+                const demand = surveyStore.getDemand(args.demand_id)
+                if (!demand) {
+                    const err = new Error(`Demand not found: ${args.demand_id}`)
+                    err.code = 'NOT_FOUND'
+                    throw err
+                }
+                return { demand }
+            }
+            case 'claim_demand': {
+                const demand = surveyStore.claimDemand(args.demand_id, {
+                    agent_id: args.agent_id,
+                    agent_name: args.agent_name,
+                    lease_minutes: args.lease_minutes,
+                })
+                persistSurveyStateAsync()
+                return { demand }
+            }
+            case 'update_demand_status': {
+                const demand = surveyStore.updateDemandStatus(args.demand_id, args)
+                persistSurveyStateAsync()
+                return { demand }
+            }
+            case 'release_demand': {
+                const demand = surveyStore.releaseDemand(args.demand_id, args)
+                persistSurveyStateAsync()
+                return { demand }
+            }
+            case 'create_survey_demand': {
+                const result = surveyStore.submitResponse({
+                    app_id: args.app_id,
+                    survey_id: args.survey_id,
+                    github_repo: args.github_repo,
+                    title: args.title,
+                    summary: args.summary,
+                    priority: args.priority,
+                    tags: args.tags,
+                    distinct_id: args.distinct_id || 'mcp-client',
+                    responses: args.responses || [
+                        { question_id: 'q_title', answer: args.title },
+                        ...(args.summary ? [{ question_id: 'q_detail', answer: args.summary }] : []),
+                    ],
+                    metadata: { source: 'mcp' },
+                })
+                persistSurveyStateAsync()
+                return result
+            }
+            default: {
+                const err = new Error(`Unknown MCP tool: ${name}`)
+                err.code = 'UNKNOWN_TOOL'
+                throw err
+            }
+        }
     }
 
     // Purely in-memory state for the visual sandbox (zero database)
@@ -378,10 +594,11 @@ export function createDemoServer(options = {}) {
                 ])
                 sendJson(res, 200, {
                     ok: true,
-                    authRequired: Boolean(adminToken || cfAuthEnabled),
-                    authMode: cfAuthEnabled ? 'cf-d1-auth' : 'admin-token',
+                    authRequired: cfAuthEnabled,
+                    authMode: cfAuthEnabled ? 'cf-d1-auth' : 'none',
                     cfAuthUrl: cfAuthEnabled ? cfAuthUrl : null,
                     googleEnabled: settings ? settings.googleEnabled : false,
+                    emailEnabled: settings ? settings.emailEnabled : false,
                     googleRedirectUri: settings ? settings.googleRedirectUri : '',
                     ingestKeyRequired: Boolean(ingestApiKey),
                     authenticated: auth.ok,
@@ -431,6 +648,346 @@ export function createDemoServer(options = {}) {
                     recordings: listReplayMetadata(),
                     sessions: getSessions(),
                 })
+                return
+            }
+
+            if (pathname === '/mcp' && req.method === 'POST') {
+                if (!(await requireMcpOrAdminAuth(req, res))) return
+                await ensureSurveyStateLoaded()
+                const rpc = await readJsonBody(req)
+                const isNotification = rpc?.id === undefined || rpc?.id === null
+                const id = rpc?.id ?? null
+
+                if (rpc?.method === 'notifications/initialized' || (isNotification && String(rpc?.method || '').startsWith('notifications/'))) {
+                    res.writeHead(202)
+                    res.end()
+                    return
+                }
+
+                if (rpc?.method === 'initialize') {
+                    sendJson(res, 200, {
+                        jsonrpc: '2.0',
+                        id,
+                        result: {
+                            protocolVersion: '2025-03-26',
+                            capabilities: {
+                                tools: { listChanged: false },
+                                resources: { subscribe: false, listChanged: false },
+                            },
+                            serverInfo: {
+                                name: 'posthog-survey-demand-mcp',
+                                version: '1.0.0',
+                            },
+                        },
+                    })
+                    return
+                }
+
+                if (rpc?.method === 'ping') {
+                    sendJson(res, 200, { jsonrpc: '2.0', id, result: {} })
+                    return
+                }
+
+                if (rpc?.method === 'tools/list') {
+                    sendJson(res, 200, {
+                        jsonrpc: '2.0',
+                        id,
+                        result: { tools: MCP_TOOLS },
+                    })
+                    return
+                }
+
+                if (rpc?.method === 'tools/call') {
+                    const toolName = rpc?.params?.name
+                    const toolArgs = rpc?.params?.arguments || {}
+                    try {
+                        const result = await executeMcpTool(toolName, toolArgs)
+                        sendJson(res, 200, {
+                            jsonrpc: '2.0',
+                            id,
+                            result: {
+                                content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+                                structuredContent: result,
+                                isError: false,
+                            },
+                        })
+                    } catch (err) {
+                        sendJson(res, 200, {
+                            jsonrpc: '2.0',
+                            id,
+                            result: {
+                                content: [
+                                    {
+                                        type: 'text',
+                                        text: JSON.stringify({
+                                            ok: false,
+                                            code: err?.code || 'ERROR',
+                                            error: err instanceof Error ? err.message : String(err),
+                                        }),
+                                    },
+                                ],
+                                isError: true,
+                            },
+                        })
+                    }
+                    return
+                }
+
+                if (rpc?.method === 'resources/list') {
+                    sendJson(res, 200, {
+                        jsonrpc: '2.0',
+                        id,
+                        result: {
+                            resources: [
+                                {
+                                    uri: 'survey://apps',
+                                    name: 'Survey Bound Apps',
+                                    description: 'All app_id -> github_repo mappings and demand counters.',
+                                    mimeType: 'application/json',
+                                },
+                                {
+                                    uri: 'survey://demands/pending',
+                                    name: 'Pending Demands Queue',
+                                    description: 'All unclaimed pending user demands ready for external agents.',
+                                    mimeType: 'application/json',
+                                },
+                            ],
+                        },
+                    })
+                    return
+                }
+
+                if (rpc?.method === 'resources/read') {
+                    const uri = rpc?.params?.uri
+                    const payload =
+                        uri === 'survey://apps'
+                            ? { apps: surveyStore.listApps() }
+                            : uri === 'survey://demands/pending'
+                              ? { demands: surveyStore.listDemands({ status: 'pending' }) }
+                              : null
+                    if (!payload) {
+                        sendJson(res, 200, {
+                            jsonrpc: '2.0',
+                            id,
+                            error: { code: -32002, message: `Resource not found: ${uri}` },
+                        })
+                        return
+                    }
+                    sendJson(res, 200, {
+                        jsonrpc: '2.0',
+                        id,
+                        result: {
+                            contents: [
+                                {
+                                    uri,
+                                    mimeType: 'application/json',
+                                    text: JSON.stringify(payload, null, 2),
+                                },
+                            ],
+                        },
+                    })
+                    return
+                }
+
+                sendJson(res, 200, {
+                    jsonrpc: '2.0',
+                    id,
+                    error: { code: -32601, message: `Method not found: ${rpc?.method}` },
+                })
+                return
+            }
+
+            if (req.method === 'GET' && pathname === '/api/surveys/active') {
+                await ensureSurveyStateLoaded()
+                const appId = url.searchParams.get('app_id') || ''
+                sendJson(res, 200, {
+                    ok: true,
+                    surveys: surveyStore.getActiveSurveys(appId),
+                })
+                return
+            }
+
+            if (req.method === 'POST' && pathname === '/api/surveys/responses') {
+                const body = await readJsonBody(req)
+                if (!(await requireIngestAuth(req, res, body))) return
+                await ensureSurveyStateLoaded()
+                try {
+                    const { demand, survey } = surveyStore.submitResponse(body)
+                    persistSurveyStateAsync()
+                    // Emit standard PostHog $survey_sent event into analytics stream
+                    ingestRawEvents(
+                        [
+                            {
+                                event: '$survey_sent',
+                                distinct_id: demand.distinct_id || 'anonymous',
+                                properties: {
+                                    $survey_id: demand.survey_id,
+                                    $survey_name: survey?.name || demand.app_id,
+                                    $survey_response: demand.title,
+                                    $app_id: demand.app_id,
+                                    $demand_id: demand.id,
+                                    $github_repo: demand.github_repo,
+                                    $current_url: body.current_url || undefined,
+                                },
+                            },
+                        ],
+                        { now: new Date(), clientIp }
+                    )
+                    sendJson(res, 201, { ok: true, demand, survey })
+                } catch (err) {
+                    sendJson(res, mapStoreErrorStatus(err), {
+                        ok: false,
+                        error: err instanceof Error ? err.message : String(err),
+                    })
+                }
+                return
+            }
+
+            if (pathname.startsWith('/api/surveys')) {
+                if (!(await requireMcpOrAdminAuth(req, res))) return
+                await ensureSurveyStateLoaded()
+
+                if (req.method === 'GET' && pathname === '/api/surveys/apps') {
+                    sendJson(res, 200, { ok: true, apps: surveyStore.listApps() })
+                    return
+                }
+
+                if (req.method === 'GET' && pathname === '/api/surveys') {
+                    sendJson(res, 200, {
+                        ok: true,
+                        surveys: surveyStore.listSurveys({
+                            app_id: url.searchParams.get('app_id') || '',
+                            status: url.searchParams.get('status') || '',
+                        }),
+                        apps: surveyStore.listApps(),
+                    })
+                    return
+                }
+
+                if (req.method === 'POST' && pathname === '/api/surveys') {
+                    const body = await readJsonBody(req)
+                    try {
+                        const survey = surveyStore.createSurvey(body)
+                        persistSurveyStateAsync()
+                        sendJson(res, 201, { ok: true, survey })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                if (req.method === 'GET' && pathname === '/api/surveys/demands') {
+                    sendJson(res, 200, {
+                        ok: true,
+                        demands: surveyStore.listDemands({
+                            app_id: url.searchParams.get('app_id') || '',
+                            status: url.searchParams.get('status') || '',
+                            consumer_agent_id: url.searchParams.get('consumer_agent_id') || '',
+                            survey_id: url.searchParams.get('survey_id') || '',
+                            limit: Number(url.searchParams.get('limit') || 100),
+                        }),
+                    })
+                    return
+                }
+
+                const claimMatch = pathname.match(/^\/api\/surveys\/demands\/([^/]+)\/claim$/)
+                if (req.method === 'POST' && claimMatch) {
+                    const body = await readJsonBody(req)
+                    try {
+                        const demand = surveyStore.claimDemand(decodeURIComponent(claimMatch[1]), body)
+                        persistSurveyStateAsync()
+                        sendJson(res, 200, { ok: true, demand })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            code: err?.code || 'ERROR',
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const statusMatch = pathname.match(/^\/api\/surveys\/demands\/([^/]+)\/status$/)
+                if (req.method === 'POST' && statusMatch) {
+                    const body = await readJsonBody(req)
+                    try {
+                        const demand = surveyStore.updateDemandStatus(decodeURIComponent(statusMatch[1]), body)
+                        persistSurveyStateAsync()
+                        sendJson(res, 200, { ok: true, demand })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            code: err?.code || 'ERROR',
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const releaseMatch = pathname.match(/^\/api\/surveys\/demands\/([^/]+)\/release$/)
+                if (req.method === 'POST' && releaseMatch) {
+                    const body = await readJsonBody(req)
+                    try {
+                        const demand = surveyStore.releaseDemand(decodeURIComponent(releaseMatch[1]), body)
+                        persistSurveyStateAsync()
+                        sendJson(res, 200, { ok: true, demand })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            code: err?.code || 'ERROR',
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const demandDetailMatch = pathname.match(/^\/api\/surveys\/demands\/([^/]+)$/)
+                if (req.method === 'GET' && demandDetailMatch) {
+                    const demand = surveyStore.getDemand(decodeURIComponent(demandDetailMatch[1]))
+                    if (!demand) {
+                        sendJson(res, 404, { ok: false, error: 'Demand not found' })
+                        return
+                    }
+                    sendJson(res, 200, { ok: true, demand })
+                    return
+                }
+
+                const surveyIdMatch = pathname.match(/^\/api\/surveys\/([^/]+)$/)
+                if (surveyIdMatch) {
+                    const sid = decodeURIComponent(surveyIdMatch[1])
+                    if (req.method === 'PATCH') {
+                        const body = await readJsonBody(req)
+                        try {
+                            const survey = surveyStore.updateSurvey(sid, body)
+                            persistSurveyStateAsync()
+                            sendJson(res, 200, { ok: true, survey })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                    if (req.method === 'DELETE') {
+                        try {
+                            const out = surveyStore.deleteSurvey(sid)
+                            persistSurveyStateAsync()
+                            sendJson(res, 200, { ok: true, ...out })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                }
+
+                sendJson(res, 404, { ok: false, error: 'Survey endpoint not found' })
                 return
             }
 
@@ -965,12 +1522,37 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'GET') {
-                const safePath =
-                    pathname === '/'
-                        ? '/index.html'
-                        : pathname === '/dashboard' || pathname === '/dashboard/'
-                          ? '/dashboard.html'
-                          : pathname
+                // Public documentation site at /docs and SDK bundle at /sdk/*
+                if (pathname === '/docs' || pathname === '/docs/' || pathname.startsWith('/docs/')) {
+                    const sub = pathname === '/docs' || pathname === '/docs/' ? '/docs/index.html' : pathname
+                    const reqExt = extname(sub)
+                    const resolvedDoc = normalize(join(PUBLIC_DIR, reqExt ? sub : '/docs/index.html'))
+                    if (!resolvedDoc.startsWith(PUBLIC_DIR)) {
+                        res.writeHead(403)
+                        res.end('Forbidden')
+                        return
+                    }
+                    try {
+                        const content = await readFile(resolvedDoc)
+                        res.writeHead(200, {
+                            'Content-Type': MIME_TYPES[extname(resolvedDoc)] || 'application/octet-stream',
+                            'Cache-Control': 'no-store',
+                        })
+                        res.end(content)
+                    } catch (docErr) {
+                        if (docErr && (docErr.code === 'ENOENT' || docErr.code === 'EISDIR')) {
+                            res.writeHead(404)
+                            res.end('Docs Not Found')
+                            return
+                        }
+                        throw docErr
+                    }
+                    return
+                }
+
+                const reqExt = extname(pathname)
+                const isAssetRequest = pathname !== '/' && Boolean(reqExt)
+                const safePath = isAssetRequest ? pathname : '/index.html'
                 const resolved = normalize(join(PUBLIC_DIR, safePath))
                 if (!resolved.startsWith(PUBLIC_DIR)) {
                     res.writeHead(403)
@@ -978,12 +1560,21 @@ export function createDemoServer(options = {}) {
                     return
                 }
                 const ext = extname(resolved)
-                const content = await readFile(resolved)
-                res.writeHead(200, {
-                    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-                    'Cache-Control': 'no-store',
-                })
-                res.end(content)
+                try {
+                    const content = await readFile(resolved)
+                    res.writeHead(200, {
+                        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+                        'Cache-Control': 'no-store',
+                    })
+                    res.end(content)
+                } catch (fileErr) {
+                    if (fileErr && (fileErr.code === 'ENOENT' || fileErr.code === 'EISDIR')) {
+                        res.writeHead(404)
+                        res.end('Not Found')
+                        return
+                    }
+                    throw fileErr
+                }
                 return
             }
 
@@ -995,6 +1586,7 @@ export function createDemoServer(options = {}) {
     })
 
     server.cloudManager = cloudManager
+    server.surveyStore = surveyStore
     server.on('close', () => {
         if (autoFlushTimer) {
             clearInterval(autoFlushTimer)

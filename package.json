@@ -5,8 +5,14 @@
   "type": "module",
   "main": "src/index.js",
   "scripts": {
+    "build": "npm --prefix web run build && node sdk/build.mjs && node docs-site/build.mjs",
+    "build:web": "npm --prefix web run build",
+    "build:sdk": "node sdk/build.mjs",
+    "build:docs": "node docs-site/build.mjs",
+    "dev:web": "npm --prefix web run dev",
     "test": "node --test test/core.test.js",
-    "demo": "node demo/server.js"
+    "demo": "node demo/server.js",
+    "mcp": "node mcp/survey-mcp-server.js"
   },
   "engines": {
     "node": ">=20.0.0"

@@ -151,8 +151,20 @@ resource "google_cloud_run_v2_service" "web_analytics" {
         value = tostring(var.flush_interval_ms)
       }
       env {
-        name  = "ADMIN_TOKEN"
-        value = var.admin_token
+        name  = "CF_AUTH_URL"
+        value = var.cf_auth_url
+      }
+      env {
+        name  = "CF_AUTH_JWT_ISSUER"
+        value = var.cf_auth_jwt_issuer
+      }
+      env {
+        name  = "CF_AUTH_JWT_SECRET"
+        value = var.cf_auth_jwt_secret
+      }
+      env {
+        name  = "ALLOWED_ADMIN_EMAILS"
+        value = var.allowed_admin_emails
       }
       env {
         name  = "INGEST_API_KEY"

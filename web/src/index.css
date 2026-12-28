@@ -1,0 +1,106 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 60 14% 95%;
+    --foreground: 228 15% 13%;
+    --sidebar: 60 11% 92%;
+    --sidebar-foreground: 228 15% 16%;
+    --sidebar-border: 60 9% 86%;
+    --sidebar-accent: 60 10% 87%;
+    --card: 0 0% 100%;
+    --card-foreground: 228 15% 13%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 228 15% 13%;
+    --primary: 224 100% 56%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 60 10% 92%;
+    --secondary-foreground: 228 15% 18%;
+    --muted: 60 10% 93%;
+    --muted-foreground: 226 10% 42%;
+    --accent: 60 10% 90%;
+    --accent-foreground: 228 15% 13%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 60 9% 86%;
+    --input: 60 8% 82%;
+    --ring: 224 100% 56%;
+    --radius: 0.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+}
+
+/* Custom subtle scrollbars for warm light PostHog UI */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d1d1c8;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #b8b8ae;
+}
+
+/* Session replay ripple animation */
+@keyframes replayRipple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.35);
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.4);
+    opacity: 0;
+  }
+}
+
+.replay-click-ripple {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 9999px;
+  border: 2px solid #f54e00;
+  background: rgba(245, 78, 0, 0.16);
+  pointer-events: none;
+  animation: replayRipple 550ms ease-out forwards;
+}
+
+.replay-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #1d4aff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(29, 74, 255, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  transition: transform 80ms linear, opacity 160ms ease;
+  z-index: 20;
+  margin-left: -7px;
+  margin-top: -7px;
+}

@@ -566,8 +566,8 @@ test('demo server HTTP API: seed demo data, /api/dashboard filtering, and /dashb
         const htmlRes = await fetch(`${baseUrl}/dashboard`)
         assert.equal(htmlRes.status, 200)
         const html = await htmlRes.text()
-        assert.ok(html.includes('PostHog Web Analytics Dashboard'))
-        assert.ok(html.includes('dash-replay-section'))
+        assert.ok(html.includes('<title>PostHog Web Analytics Dashboard</title>'))
+        assert.ok(html.includes('id="root"'))
 
         const seedRes = await fetch(`${baseUrl}/api/demo/seed`, { method: 'POST' })
         assert.equal(seedRes.status, 200)
@@ -642,9 +642,8 @@ test('demo server HTTP API: dynamic GCP cloud config update and status', async (
     }
 })
 
-test('demo server security: admin auth, ingest API key, security headers, and rate limiting', async () => {
+test('demo server security: ingest API key, security headers, origin allowlist, rate limiting, and no admin token', async () => {
     const server = createDemoServer({
-        adminToken: 'super-secret-admin-token',
         ingestApiKey: 'ingest-key-123',
         rateLimitRpm: 10,
         allowedOrigins: ['https://allowed.example.com'],
@@ -654,22 +653,17 @@ test('demo server security: admin auth, ingest API key, security headers, and ra
     const baseUrl = `http://127.0.0.1:${addr.port}`
 
     try {
-        // 1. Auth status is public & reports authRequired without leaking secrets
+        // 1. Auth status is public & reports no admin-token mode
         const authStatus = await fetch(`${baseUrl}/api/auth/status`)
         assert.equal(authStatus.status, 200)
         assert.equal(authStatus.headers.get('x-content-type-options'), 'nosniff')
         assert.equal(authStatus.headers.get('x-frame-options'), 'SAMEORIGIN')
         const authData = await authStatus.json()
-        assert.equal(authData.authRequired, true)
+        assert.equal(authData.authRequired, false)
+        assert.equal(authData.authMode, 'none')
         assert.equal(authData.ingestKeyRequired, true)
-        assert.equal(authData.authenticated, false)
 
-        // 2. Unauthenticated admin & cloud routes return 401
-        assert.equal((await fetch(`${baseUrl}/api/dashboard`)).status, 401)
-        assert.equal((await fetch(`${baseUrl}/api/cloud/status`)).status, 401)
-        assert.equal((await fetch(`${baseUrl}/api/cloud/test`, { method: 'POST' })).status, 401)
-
-        // 3. Unauthenticated capture returns 401
+        // 2. Unauthenticated capture returns 401
         const unauthCap = await fetch(`${baseUrl}/api/capture`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -677,7 +671,7 @@ test('demo server security: admin auth, ingest API key, security headers, and ra
         })
         assert.equal(unauthCap.status, 401)
 
-        // 4. Disallowed Origin returns 403
+        // 3. Disallowed Origin returns 403
         const badOrigin = await fetch(`${baseUrl}/api/capture`, {
             method: 'POST',
             headers: {
@@ -689,7 +683,7 @@ test('demo server security: admin auth, ingest API key, security headers, and ra
         })
         assert.equal(badOrigin.status, 403)
 
-        // 5. Valid ingest key succeeds
+        // 4. Valid ingest key succeeds
         const goodCap = await fetch(`${baseUrl}/api/capture`, {
             method: 'POST',
             headers: {
@@ -701,15 +695,9 @@ test('demo server security: admin auth, ingest API key, security headers, and ra
         })
         assert.equal(goodCap.status, 200)
 
-        // 6. Valid admin token succeeds on protected routes
-        const goodDash = await fetch(`${baseUrl}/api/dashboard`, {
-            headers: { 'X-Admin-Token': 'super-secret-admin-token' },
-        })
-        assert.equal(goodDash.status, 200)
-
-        // 7. Rate limit triggers 429 after 10 requests in 1 min
+        // 5. Rate limit triggers 429 after 10 requests in 1 min
         let got429 = false
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 10; i++) {
             const r = await fetch(`${baseUrl}/api/auth/status`)
             if (r.status === 429) {
                 got429 = true
@@ -808,7 +796,6 @@ test('demo server security: cf-d1-auth Google login mode, allowlist RBAC, JWT va
     }
 
     const server = createDemoServer({
-        adminToken: 'legacy-admin-token',
         ingestApiKey: 'ingest-key-123',
         cfAuthUrl,
         cfAuthJwtIssuer: issuer,
@@ -822,7 +809,7 @@ test('demo server security: cf-d1-auth Google login mode, allowlist RBAC, JWT va
     const baseUrl = `http://127.0.0.1:${addr.port}`
 
     try {
-        // 1. Auth status advertises cf-d1-auth mode, Google status, and updated CSP
+        // 1. Auth status advertises cf-d1-auth mode, Google & Email status, and updated CSP
         const statusRes = await fetch(`${baseUrl}/api/auth/status`)
         assert.equal(statusRes.status, 200)
         const csp = statusRes.headers.get('content-security-policy') || ''
@@ -831,6 +818,7 @@ test('demo server security: cf-d1-auth Google login mode, allowlist RBAC, JWT va
         const statusJson = await statusRes.json()
         assert.equal(statusJson.authMode, 'cf-d1-auth')
         assert.equal(statusJson.googleEnabled, true)
+        assert.equal(statusJson.emailEnabled, true)
         assert.equal(statusJson.authenticated, false)
 
         // 2. Unauth / forged JWT -> 401
@@ -854,11 +842,148 @@ test('demo server security: cf-d1-auth Google login mode, allowlist RBAC, JWT va
         })
         assert.equal(adminRes.status, 200)
 
-        // 5. Legacy X-Admin-Token continues working for automation
+        // 5. Legacy X-Admin-Token is rejected (token login mode removed)
         const legacyRes = await fetch(`${baseUrl}/api/dashboard`, {
             headers: { 'X-Admin-Token': 'legacy-admin-token' },
         })
-        assert.equal(legacyRes.status, 200)
+        assert.equal(legacyRes.status, 401)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('surveys & passive MCP demand repository: lifecycle, conflict lock, owner check, and JSON-RPC tools', async () => {
+    const server = createDemoServer({
+        ingestApiKey: 'test-mcp-key',
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    async function callMcp(method, params, apiKey = 'test-mcp-key') {
+        const res = await fetch(`${baseUrl}/mcp`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) }),
+        })
+        return { status: res.status, body: await res.json() }
+    }
+
+    try {
+        // 1. /mcp requires API key
+        const unauthMcp = await callMcp('tools/list', undefined, '')
+        assert.equal(unauthMcp.status, 401)
+
+        // 2. initialize + tools/list
+        const initRes = await callMcp('initialize', { protocolVersion: '2025-03-26' })
+        assert.equal(initRes.status, 200)
+        assert.equal(initRes.body.result.serverInfo.name, 'posthog-survey-demand-mcp')
+
+        const listToolsRes = await callMcp('tools/list')
+        assert.equal(listToolsRes.body.result.tools.length, 7)
+
+        // 3. Submit survey response via REST (creates pending demand + emits $survey_sent)
+        const submitRes = await fetch(`${baseUrl}/api/surveys/responses`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-mcp-key' },
+            body: JSON.stringify({
+                app_id: 'analyze-posthog',
+                title: 'Add CSV export',
+                priority: 'high',
+                distinct_id: 'survey_tester_1',
+                responses: [{ question_id: 'q_title', answer: 'Add CSV export' }],
+            }),
+        })
+        assert.equal(submitRes.status, 201)
+        const submitData = await submitRes.json()
+        const demandId = submitData.demand.id
+        assert.equal(submitData.demand.status, 'pending')
+        assert.equal(submitData.demand.github_repo, 'gansxx/analyze_posthog')
+
+        // 4. Passive pull via MCP list_demands
+        const pullRes = await callMcp('tools/call', {
+            name: 'list_demands',
+            arguments: { app_id: 'analyze-posthog', status: 'pending' },
+        })
+        assert.equal(pullRes.body.result.isError, false)
+        assert.equal(pullRes.body.result.structuredContent.demands.length, 1)
+
+        // 5. Claim by Agent A succeeds and returns claim_token
+        const claimA = await callMcp('tools/call', {
+            name: 'claim_demand',
+            arguments: { demand_id: demandId, agent_id: 'agent-alpha', agent_name: 'Agent Alpha' },
+        })
+        assert.equal(claimA.body.result.isError, false)
+        const claimToken = claimA.body.result.structuredContent.demand.claim_token
+        assert.ok(claimToken)
+
+        // 6. Claim by Agent B while lease active returns conflict error
+        const claimB = await callMcp('tools/call', {
+            name: 'claim_demand',
+            arguments: { demand_id: demandId, agent_id: 'agent-beta' },
+        })
+        assert.equal(claimB.body.result.isError, true)
+        assert.ok(claimB.body.result.content[0].text.includes('CONFLICT'))
+
+        // 7. Update status by wrong agent fails with FORBIDDEN
+        const badUpdate = await callMcp('tools/call', {
+            name: 'update_demand_status',
+            arguments: { demand_id: demandId, agent_id: 'agent-beta', status: 'completed' },
+        })
+        assert.equal(badUpdate.body.result.isError, true)
+        assert.ok(badUpdate.body.result.content[0].text.includes('FORBIDDEN'))
+
+        // 8. Owner updates status to pr_opened then completed
+        const prRes = await callMcp('tools/call', {
+            name: 'update_demand_status',
+            arguments: {
+                demand_id: demandId,
+                agent_id: 'agent-alpha',
+                claim_token: claimToken,
+                status: 'pr_opened',
+                pr_url: 'https://github.com/gansxx/analyze_posthog/pull/99',
+                pr_number: 99,
+            },
+        })
+        assert.equal(prRes.body.result.isError, false)
+        assert.equal(prRes.body.result.structuredContent.demand.status, 'pr_opened')
+
+        const doneRes = await callMcp('tools/call', {
+            name: 'update_demand_status',
+            arguments: {
+                demand_id: demandId,
+                agent_id: 'agent-alpha',
+                claim_token: claimToken,
+                status: 'completed',
+                note: 'Merged and deployed',
+            },
+        })
+        assert.equal(doneRes.body.result.isError, false)
+        assert.equal(doneRes.body.result.structuredContent.demand.status, 'completed')
+        assert.equal(doneRes.body.result.structuredContent.demand.consumer_agent_id, 'agent-alpha')
+
+        // 9. Public /api/surveys/active is readable without API key
+        const activeRes = await fetch(`${baseUrl}/api/surveys/active?app_id=analyze-posthog`)
+        assert.equal(activeRes.status, 200)
+        const activeData = await activeRes.json()
+        assert.equal(activeData.surveys.length, 1)
+
+        // 10. Create custom survey bound to another repo
+        const createSurv = await fetch(`${baseUrl}/api/surveys`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'test-mcp-key' },
+            body: JSON.stringify({
+                name: 'FolioStream Feedback',
+                app_id: 'foliostream',
+                github_repo: 'gansxx/refer',
+            }),
+        })
+        assert.equal(createSurv.status, 201)
+        const appsRes = await callMcp('tools/call', { name: 'list_survey_apps', arguments: {} })
+        assert.equal(appsRes.body.result.structuredContent.apps.length, 2)
     } finally {
         await new Promise((resolve) => server.close(resolve))
     }

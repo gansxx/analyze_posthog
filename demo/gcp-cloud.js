@@ -618,6 +618,33 @@ export function createGcpCloudManager(initialOverrides = {}) {
         }
     }
 
+    async function saveJsonState(objectName, payload) {
+        if (!config.enabled || !config.gcsBucket) {
+            return { skipped: true, reason: 'cloud disabled or gcsBucket not configured' }
+        }
+        const buf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8')
+        return uploadGcsObject(objectName, buf, 'application/json; charset=utf-8')
+    }
+
+    async function loadJsonState(objectName) {
+        if (!config.enabled || !config.gcsBucket) {
+            return null
+        }
+        const { token } = await getAccessToken()
+        const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(
+            config.gcsBucket
+        )}/o/${encodeURIComponent(objectName)}?alt=media`
+        const resp = await fetch(url, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+        })
+        if (resp.status === 404) return null
+        if (!resp.ok) {
+            throw new Error(`GCS loadJsonState ${resp.status}: ${await resp.text()}`)
+        }
+        return resp.json()
+    }
+
     return {
         getConfig,
         updateConfig,
@@ -627,5 +654,7 @@ export function createGcpCloudManager(initialOverrides = {}) {
         flush,
         triggerPendingBigQueryLoad,
         runLightweightCloudTest,
+        saveJsonState,
+        loadJsonState,
     }
 }
