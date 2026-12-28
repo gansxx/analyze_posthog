@@ -988,3 +988,94 @@ test('surveys & passive MCP demand repository: lifecycle, conflict lock, owner c
         await new Promise((resolve) => server.close(resolve))
     }
 })
+
+test('multi-project isolation: separate buckets for events, sessions, heatmaps, replays, reset, and CRUD', async () => {
+    const server = createDemoServer({
+        ingestApiKey: 'proj-test-key',
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    try {
+        // 1. Default project '1' exists and cannot be deleted
+        const list1 = await (
+            await fetch(`${baseUrl}/api/projects`, { headers: { 'X-API-Key': 'proj-test-key' } })
+        ).json()
+        assert.equal(list1.projects.length, 1)
+        assert.equal(list1.projects[0].id, '1')
+
+        const delDefault = await fetch(`${baseUrl}/api/projects/1`, {
+            method: 'DELETE',
+            headers: { 'X-API-Key': 'proj-test-key' },
+        })
+        assert.equal(delDefault.status, 400)
+
+        // 2. Create second project
+        const createRes = await fetch(`${baseUrl}/api/projects`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'proj-test-key' },
+            body: JSON.stringify({ name: 'FolioStream Staging', app_id: 'foliostream-staging' }),
+        })
+        assert.equal(createRes.status, 201)
+        const proj2 = (await createRes.json()).project
+        assert.ok(proj2.id && proj2.id !== '1')
+
+        // 3. Capture 1 event into project '1' and 2 events into proj2
+        await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'proj-test-key', 'X-Project-Id': '1' },
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$pageview',
+                        distinct_id: 'u_p1',
+                        properties: { $current_url: 'https://p1.example.com/', $session_id: '0193a100-aaaa-7000-8000-000000000001' },
+                    },
+                ],
+            }),
+        })
+        await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': 'proj-test-key', 'X-Project-Id': proj2.id },
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$pageview',
+                        distinct_id: 'u_p2_a',
+                        properties: { $current_url: 'https://p2.example.com/', $session_id: '0193a100-bbbb-7000-8000-000000000001' },
+                    },
+                    {
+                        event: '$pageview',
+                        distinct_id: 'u_p2_b',
+                        properties: { $current_url: 'https://p2.example.com/pricing', $session_id: '0193a100-bbbb-7000-8000-000000000002' },
+                    },
+                ],
+            }),
+        })
+
+        // 4. Dashboard metrics are completely isolated
+        const d1 = (await (await fetch(`${baseUrl}/api/dashboard?project_id=1`)).json()).metrics
+        const d2 = (await (await fetch(`${baseUrl}/api/dashboard?project_id=${proj2.id}`)).json()).metrics
+        assert.equal(d1.overview.totalEvents, 1)
+        assert.equal(d1.overview.uniqueVisitors, 1)
+        assert.equal(d2.overview.totalEvents, 2)
+        assert.equal(d2.overview.uniqueVisitors, 2)
+
+        // 5. Resetting proj2 does NOT wipe project '1'
+        await fetch(`${baseUrl}/api/reset?project_id=${proj2.id}`, { method: 'POST' })
+        const d1After = (await (await fetch(`${baseUrl}/api/dashboard?project_id=1`)).json()).metrics
+        const d2After = (await (await fetch(`${baseUrl}/api/dashboard?project_id=${proj2.id}`)).json()).metrics
+        assert.equal(d1After.overview.totalEvents, 1)
+        assert.equal(d2After.overview.totalEvents, 0)
+
+        // 6. Delete proj2 succeeds
+        const del2 = await fetch(`${baseUrl}/api/projects/${proj2.id}`, {
+            method: 'DELETE',
+            headers: { 'X-API-Key': 'proj-test-key' },
+        })
+        assert.equal(del2.status, 200)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})

@@ -8,6 +8,7 @@ import {
     aggregateSessions,
     buildSessionReplayBlock,
     computeDashboardMetrics,
+    createProjectStore,
     createSurveyStore,
     decompressReplayBlock,
     normalizeSnapshotPayload,
@@ -423,16 +424,80 @@ export function createDemoServer(options = {}) {
         }
     }
 
-    // Purely in-memory state for the visual sandbox (zero database)
-    /** @type {Array<{ id: string, receivedAt: string, rawEvent: Record<string, any>, result: Record<string, any> }>} */
-    let records = []
-    /** @type {Array<Record<string, any>>} */
-    let heatmapEvents = []
-    /** @type {Map<string, Array<Record<string, any>>>} */
-    const replayRawBySession = new Map()
-    /** @type {Map<string, ReturnType<typeof buildSessionReplayBlock>>} */
-    const replayBlocksBySession = new Map()
+    const projectStore = createProjectStore(options.initialProjectState || null)
+    let projectStateLoadedFromGcs = Boolean(options.initialProjectState)
+    let projectPersistPromise = null
+    const PROJECT_STATE_OBJECT = 'projects/state.json'
+
+    async function ensureProjectStateLoaded() {
+        if (projectStateLoadedFromGcs) return
+        projectStateLoadedFromGcs = true
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        try {
+            const remote = await cloudManager.loadJsonState(PROJECT_STATE_OBJECT)
+            if (remote) {
+                projectStore.importState(remote)
+            }
+        } catch (err) {
+            console.error('[projects] failed to load state from GCS:', err instanceof Error ? err.message : err)
+        }
+    }
+
+    function persistProjectStateAsync() {
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        const snapshot = projectStore.exportState()
+        projectPersistPromise = (projectPersistPromise || Promise.resolve())
+            .catch(() => {})
+            .then(() => cloudManager.saveJsonState(PROJECT_STATE_OBJECT, snapshot))
+            .catch((err) => {
+                console.error('[projects] failed to persist state to GCS:', err instanceof Error ? err.message : err)
+            })
+    }
+
+    // Purely in-memory per-project state buckets (zero database)
+    /** @type {Map<string, { projectId: string, records: any[], heatmapEvents: any[], replayRawBySession: Map<string, any[]>, replayBlocksBySession: Map<string, any> }>} */
+    const projectBuckets = new Map()
     const cloudManager = createGcpCloudManager()
+
+    function resolveProjectId(req, url, body = null) {
+        const headerVal = req?.headers?.['x-project-id']
+        const fromHeader = typeof headerVal === 'string' ? headerVal.trim() : ''
+        const fromQuery = url?.searchParams?.get('project_id')?.trim() || ''
+        const fromBody =
+            body && body.project_id !== undefined && body.project_id !== null
+                ? String(body.project_id).trim()
+                : ''
+        return fromQuery || fromHeader || fromBody || '1'
+    }
+
+    function getBucket(projectId = '1') {
+        const key = String(projectId || '1').trim() || '1'
+        projectStore.ensureProjectExists(key)
+        let bucket = projectBuckets.get(key)
+        if (!bucket) {
+            bucket = {
+                projectId: key,
+                records: [],
+                heatmapEvents: [],
+                replayRawBySession: new Map(),
+                replayBlocksBySession: new Map(),
+            }
+            projectBuckets.set(key, bucket)
+        }
+        return bucket
+    }
+
+    function collectAllReplayBlocks() {
+        const combined = new Map()
+        for (const [pid, b] of projectBuckets.entries()) {
+            for (const [sid, blk] of b.replayBlocksBySession.entries()) {
+                combined.set(pid === '1' ? sid : `${pid}_${sid}`, blk)
+            }
+        }
+        return combined
+    }
 
     let autoFlushTimer = null
     function refreshAutoFlushTimer() {
@@ -443,7 +508,7 @@ export function createDemoServer(options = {}) {
         const cfg = cloudManager.getConfig()
         if (cfg.enabled && cfg.autoFlush && cfg.gcsBucket) {
             autoFlushTimer = setInterval(() => {
-                cloudManager.flush(replayBlocksBySession).catch((err) => {
+                cloudManager.flush(collectAllReplayBlocks()).catch((err) => {
                     console.error('[gcp-cloud] autoFlush error:', err.message)
                 })
             }, cfg.flushIntervalMs)
@@ -452,23 +517,26 @@ export function createDemoServer(options = {}) {
     }
     refreshAutoFlushTimer()
 
-    function listReplayMetadata() {
-        return Array.from(replayBlocksBySession.values())
+    function listReplayMetadata(projectId = '1') {
+        const bucket = getBucket(projectId)
+        return Array.from(bucket.replayBlocksBySession.values())
             .map((b) => b.metadata)
             .sort((a, b) => String(b.end_time || '').localeCompare(String(a.end_time || '')))
     }
 
-    function getProcessedEvents() {
-        return records
+    function getProcessedEvents(projectId = '1') {
+        const bucket = getBucket(projectId)
+        return bucket.records
             .filter((r) => r.result.status === 'ok' && r.result.event)
             .map((r) => r.result.event)
     }
 
-    function getSessions() {
-        const processedEvents = getProcessedEvents()
+    function getSessions(projectId = '1') {
+        const bucket = getBucket(projectId)
+        const processedEvents = getProcessedEvents(projectId)
         const sessions = aggregateSessions(processedEvents)
         return sessions.map((session) => {
-            const replayBlock = replayBlocksBySession.get(session.session_id)
+            const replayBlock = bucket.replayBlocksBySession.get(session.session_id)
             if (replayBlock) {
                 return {
                     ...session,
@@ -481,7 +549,11 @@ export function createDemoServer(options = {}) {
         })
     }
 
-    function ingestRawEvents(rawEvents, { now = new Date(), clientIp = '127.0.0.1', anonymizeIps = false } = {}) {
+    function ingestRawEvents(
+        rawEvents,
+        { now = new Date(), clientIp = '127.0.0.1', anonymizeIps = false, projectId = '1' } = {}
+    ) {
+        const bucket = getBucket(projectId)
         const batchResults = []
         for (const item of rawEvents) {
             const rawEvent = {
@@ -490,7 +562,7 @@ export function createDemoServer(options = {}) {
             }
             const result = processWebAnalyticsEvent(rawEvent, {
                 teamId: 1,
-                projectId: 1,
+                projectId: bucket.projectId,
                 anonymizeIps,
                 now,
             })
@@ -501,15 +573,15 @@ export function createDemoServer(options = {}) {
                 rawEvent,
                 result,
             }
-            records.push(record)
-            if (records.length > MAX_RECORDS) {
-                records = records.slice(-MAX_RECORDS)
+            bucket.records.push(record)
+            if (bucket.records.length > MAX_RECORDS) {
+                bucket.records = bucket.records.slice(-MAX_RECORDS)
             }
 
             if (result.heatmapEvents?.length) {
-                heatmapEvents.push(...result.heatmapEvents)
-                if (heatmapEvents.length > MAX_RECORDS * 4) {
-                    heatmapEvents = heatmapEvents.slice(-MAX_RECORDS * 4)
+                bucket.heatmapEvents.push(...result.heatmapEvents)
+                if (bucket.heatmapEvents.length > MAX_RECORDS * 4) {
+                    bucket.heatmapEvents = bucket.heatmapEvents.slice(-MAX_RECORDS * 4)
                 }
             }
 
@@ -527,7 +599,7 @@ export function createDemoServer(options = {}) {
                 status.config.autoFlush &&
                 status.runtime.pendingEventCount >= status.config.flushBatchSize
             ) {
-                cloudManager.flush(replayBlocksBySession).catch((err) => {
+                cloudManager.flush(collectAllReplayBlocks()).catch((err) => {
                     console.error('[gcp-cloud] batch flush error:', err.message)
                 })
             }
@@ -535,32 +607,33 @@ export function createDemoServer(options = {}) {
         return batchResults
     }
 
-    function ingestReplaySnapshots(rawSnapshots) {
+    function ingestReplaySnapshots(rawSnapshots, { projectId = '1' } = {}) {
+        const bucket = getBucket(projectId)
         const touchedSessions = new Set()
         for (const item of rawSnapshots) {
             const normalized = normalizeSnapshotPayload(item)
             if (!normalized.sessionId || normalized.events.length === 0) {
                 continue
             }
-            if (!replayRawBySession.has(normalized.sessionId)) {
-                if (replayRawBySession.size >= MAX_REPLAY_SESSIONS) {
-                    const oldestKey = replayRawBySession.keys().next().value
-                    replayRawBySession.delete(oldestKey)
-                    replayBlocksBySession.delete(oldestKey)
+            if (!bucket.replayRawBySession.has(normalized.sessionId)) {
+                if (bucket.replayRawBySession.size >= MAX_REPLAY_SESSIONS) {
+                    const oldestKey = bucket.replayRawBySession.keys().next().value
+                    bucket.replayRawBySession.delete(oldestKey)
+                    bucket.replayBlocksBySession.delete(oldestKey)
                 }
-                replayRawBySession.set(normalized.sessionId, [])
+                bucket.replayRawBySession.set(normalized.sessionId, [])
             }
-            replayRawBySession.get(normalized.sessionId).push(item)
+            bucket.replayRawBySession.get(normalized.sessionId).push(item)
             touchedSessions.add(normalized.sessionId)
         }
 
         for (const sid of touchedSessions) {
-            const block = buildSessionReplayBlock(sid, replayRawBySession.get(sid), {
+            const block = buildSessionReplayBlock(sid, bucket.replayRawBySession.get(sid), {
                 teamId: 1,
                 compress: true,
             })
-            replayBlocksBySession.set(sid, block)
-            cloudManager.markReplayDirty(sid)
+            bucket.replayBlocksBySession.set(sid, block)
+            cloudManager.markReplayDirty(bucket.projectId === '1' ? sid : `${bucket.projectId}_${sid}`)
         }
     }
 
@@ -612,6 +685,9 @@ export function createDemoServer(options = {}) {
             if (req.method === 'POST' && pathname === '/api/capture') {
                 const body = await readJsonBody(req)
                 if (!(await requireIngestAuth(req, res, body))) return
+                await ensureProjectStateLoaded()
+                const projectId = resolveProjectId(req, url, body)
+                const bucket = getBucket(projectId)
                 const now = new Date()
 
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
@@ -623,16 +699,17 @@ export function createDemoServer(options = {}) {
                         ...item,
                         sent_at: item.sent_at ?? batchSentAt ?? undefined,
                     })),
-                    { now, clientIp, anonymizeIps }
+                    { now, clientIp, anonymizeIps, projectId }
                 )
 
                 sendJson(res, 200, {
                     ok: true,
+                    project_id: projectId,
                     captured: batchResults,
-                    records,
-                    heatmapEvents,
-                    sessions: getSessions(),
-                    recordings: listReplayMetadata(),
+                    records: bucket.records,
+                    heatmapEvents: bucket.heatmapEvents,
+                    sessions: getSessions(projectId),
+                    recordings: listReplayMetadata(projectId),
                 })
                 return
             }
@@ -640,13 +717,16 @@ export function createDemoServer(options = {}) {
             if (req.method === 'POST' && pathname === '/api/replay/capture') {
                 const body = await readJsonBody(req)
                 if (!(await requireIngestAuth(req, res, body))) return
+                await ensureProjectStateLoaded()
+                const projectId = resolveProjectId(req, url, body)
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
-                ingestReplaySnapshots(rawBatch)
+                ingestReplaySnapshots(rawBatch, { projectId })
 
                 sendJson(res, 200, {
                     ok: true,
-                    recordings: listReplayMetadata(),
-                    sessions: getSessions(),
+                    project_id: projectId,
+                    recordings: listReplayMetadata(projectId),
+                    sessions: getSessions(projectId),
                 })
                 return
             }
@@ -991,23 +1071,98 @@ export function createDemoServer(options = {}) {
                 return
             }
 
+            if (pathname.startsWith('/api/projects')) {
+                if (!(await requireMcpOrAdminAuth(req, res))) return
+                await ensureProjectStateLoaded()
+
+                if (req.method === 'GET' && pathname === '/api/projects') {
+                    const list = projectStore.listProjects().map((p) => {
+                        const b = projectBuckets.get(p.id)
+                        return {
+                            ...p,
+                            event_count: b ? b.records.length : 0,
+                            session_count: b ? getSessions(p.id).length : 0,
+                            replay_count: b ? b.replayBlocksBySession.size : 0,
+                            heatmap_count: b ? b.heatmapEvents.length : 0,
+                        }
+                    })
+                    sendJson(res, 200, { ok: true, projects: list })
+                    return
+                }
+
+                if (req.method === 'POST' && pathname === '/api/projects') {
+                    const body = await readJsonBody(req)
+                    try {
+                        const project = projectStore.createProject(body)
+                        getBucket(project.id)
+                        persistProjectStateAsync()
+                        sendJson(res, 201, { ok: true, project })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const projMatch = pathname.match(/^\/api\/projects\/([^/]+)$/)
+                if (projMatch) {
+                    const pid = decodeURIComponent(projMatch[1])
+                    if (req.method === 'PATCH') {
+                        const body = await readJsonBody(req)
+                        try {
+                            const project = projectStore.updateProject(pid, body)
+                            persistProjectStateAsync()
+                            sendJson(res, 200, { ok: true, project })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                    if (req.method === 'DELETE') {
+                        try {
+                            const out = projectStore.deleteProject(pid)
+                            projectBuckets.delete(pid)
+                            persistProjectStateAsync()
+                            sendJson(res, 200, { ok: true, ...out })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                }
+
+                sendJson(res, 404, { ok: false, error: 'Project endpoint not found' })
+                return
+            }
+
             if (pathname.startsWith('/api/') && !(await requireAdminAuth(req, res))) {
                 return
             }
 
             if (req.method === 'GET' && pathname === '/api/dashboard') {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
                 const channelFilter = url.searchParams.get('channel')
                 const metrics = computeDashboardMetrics(
                     {
-                        events: getProcessedEvents(),
-                        sessions: getSessions(),
-                        heatmapEvents,
-                        recordings: listReplayMetadata(),
+                        events: getProcessedEvents(projectId),
+                        sessions: getSessions(projectId),
+                        heatmapEvents: bucket.heatmapEvents,
+                        recordings: listReplayMetadata(projectId),
                     },
                     { channelFilter }
                 )
                 sendJson(res, 200, {
                     ok: true,
+                    project_id: projectId,
                     metrics,
                     generatedAt: new Date().toISOString(),
                 })
@@ -1015,6 +1170,8 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'POST' && pathname === '/api/demo/seed') {
+                const seedBody = await readJsonBody(req).catch(() => ({}))
+                const projectId = resolveProjectId(req, url, seedBody)
                 const nowMs = Date.now()
                 const seedProfiles = [
                     {
@@ -1225,7 +1382,7 @@ export function createDemoServer(options = {}) {
                     }
                 }
 
-                ingestRawEvents(rawSeedEvents, { now: new Date(nowMs), clientIp: '198.51.100.24' })
+                ingestRawEvents(rawSeedEvents, { now: new Date(nowMs), clientIp: '198.51.100.24', projectId })
 
                 // Also seed 3 multi-channel Session Replay recordings through the real Brotli pipeline
                 const replaySeedBase1 = nowMs - 26 * 60 * 1000
@@ -1401,17 +1558,19 @@ export function createDemoServer(options = {}) {
                             ],
                         },
                     },
-                ])
+                ], { projectId })
 
+                const seedBucket = getBucket(projectId)
                 const metrics = computeDashboardMetrics({
-                    events: getProcessedEvents(),
-                    sessions: getSessions(),
-                    heatmapEvents,
-                    recordings: listReplayMetadata(),
+                    events: getProcessedEvents(projectId),
+                    sessions: getSessions(projectId),
+                    heatmapEvents: seedBucket.heatmapEvents,
+                    recordings: listReplayMetadata(projectId),
                 })
 
                 sendJson(res, 200, {
                     ok: true,
+                    project_id: projectId,
                     seededSessions: seedProfiles.length,
                     metrics,
                 })
@@ -1419,16 +1578,20 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'GET' && pathname === '/api/replay/recordings') {
+                const projectId = resolveProjectId(req, url)
                 sendJson(res, 200, {
                     ok: true,
-                    recordings: listReplayMetadata(),
+                    project_id: projectId,
+                    recordings: listReplayMetadata(projectId),
                 })
                 return
             }
 
             if (req.method === 'GET' && pathname.startsWith('/api/replay/recordings/')) {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
                 const sessionId = decodeURIComponent(pathname.slice('/api/replay/recordings/'.length))
-                const block = replayBlocksBySession.get(sessionId)
+                const block = bucket.replayBlocksBySession.get(sessionId)
                 if (!block) {
                     sendJson(res, 404, { ok: false, error: 'Recording not found' })
                     return
@@ -1436,6 +1599,7 @@ export function createDemoServer(options = {}) {
                 const decompressedPairs = decompressReplayBlock(block.blockBuffer)
                 sendJson(res, 200, {
                     ok: true,
+                    project_id: projectId,
                     metadata: block.metadata,
                     events: decompressedPairs,
                     consoleLogs: block.consoleLogs,
@@ -1465,7 +1629,7 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'POST' && pathname === '/api/cloud/flush') {
-                const flushResult = await cloudManager.flush(replayBlocksBySession)
+                const flushResult = await cloudManager.flush(collectAllReplayBlocks())
                 sendJson(res, 200, {
                     ok: true,
                     flushResult,
@@ -1497,22 +1661,29 @@ export function createDemoServer(options = {}) {
             }
 
             if (req.method === 'GET' && pathname === '/api/state') {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
                 sendJson(res, 200, {
-                    records,
-                    heatmapEvents,
-                    sessions: getSessions(),
-                    recordings: listReplayMetadata(),
+                    project_id: projectId,
+                    records: bucket.records,
+                    heatmapEvents: bucket.heatmapEvents,
+                    sessions: getSessions(projectId),
+                    recordings: listReplayMetadata(projectId),
                 })
                 return
             }
 
             if (req.method === 'POST' && pathname === '/api/reset') {
-                records = []
-                heatmapEvents = []
-                replayRawBySession.clear()
-                replayBlocksBySession.clear()
+                const resetBody = await readJsonBody(req).catch(() => ({}))
+                const projectId = resolveProjectId(req, url, resetBody)
+                const bucket = getBucket(projectId)
+                bucket.records = []
+                bucket.heatmapEvents = []
+                bucket.replayRawBySession.clear()
+                bucket.replayBlocksBySession.clear()
                 sendJson(res, 200, {
                     ok: true,
+                    project_id: projectId,
                     records: [],
                     heatmapEvents: [],
                     sessions: [],
@@ -1587,6 +1758,7 @@ export function createDemoServer(options = {}) {
 
     server.cloudManager = cloudManager
     server.surveyStore = surveyStore
+    server.projectStore = projectStore
     server.on('close', () => {
         if (autoFlushTimer) {
             clearInterval(autoFlushTimer)

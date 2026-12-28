@@ -1,21 +1,27 @@
 import React, { useMemo, useState } from 'react'
-import { BookOpen, ChevronRight, LogOut, Menu, Search, X } from 'lucide-react'
+import { BookOpen, ChevronRight, FolderPlus, LogOut, Menu, Search, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Separator } from '@/components/ui/separator'
 import { ScrollArea } from '@/components/ui/scroll-area'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PostHogMark } from '@/components/AuthGate'
 import { NAV_ITEMS, type NavItem } from '@/lib/navigation'
 import { signOut } from '@/lib/auth'
 import { cn } from '@/lib/utils'
-import type { AuthStatus } from '@/types/analytics'
+import type { AuthStatus, ProjectRecord } from '@/types/analytics'
 
 interface AppShellProps {
   currentPath: string
   activeItem: NavItem
   authStatus: AuthStatus
+  projects: ProjectRecord[]
+  activeProjectId: string
+  onSelectProject: (projectId: string) => void
+  onCreateProject: (name: string) => Promise<void>
+  onDeleteProject: (projectId: string) => Promise<void>
   onNavigate: (path: string) => void
   headerActions?: React.ReactNode
   children: React.ReactNode
@@ -25,12 +31,35 @@ export function AppShell({
   currentPath,
   activeItem,
   authStatus,
+  projects,
+  activeProjectId,
+  onSelectProject,
+  onCreateProject,
+  onDeleteProject,
   onNavigate,
   headerActions,
   children,
 }: AppShellProps) {
   const [sidebarQuery, setSidebarQuery] = useState('')
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [creatingProj, setCreatingProj] = useState(false)
+  const [newProjName, setNewProjName] = useState('')
+  const [projBusy, setProjBusy] = useState(false)
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0]
+
+  const handleSubmitNewProject = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!newProjName.trim() || projBusy) return
+    setProjBusy(true)
+    try {
+      await onCreateProject(newProjName.trim())
+      setNewProjName('')
+      setCreatingProj(false)
+    } finally {
+      setProjBusy(false)
+    }
+  }
 
   const normalizedCurrent = currentPath === '/dashboard' || currentPath === '/dashboard/' ? '/' : currentPath
 
@@ -82,16 +111,62 @@ export function AppShell({
         </Button>
       </div>
 
-      {/* Project switcher pill */}
-      <div className="px-3 pt-2.5 pb-1.5 shrink-0">
-        <div className="flex items-center justify-between rounded-md border border-sidebar-border bg-white/75 px-2.5 py-1.5">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
-            <div className="truncate">
-              <div className="text-[11px] font-semibold text-foreground leading-tight truncate">CloudNote</div>
-              <div className="text-[10px] text-muted-foreground leading-tight">Project #1 · 内存实时</div>
-            </div>
+      {/* Multi-project switcher */}
+      <div className="px-3 pt-2.5 pb-1.5 shrink-0 space-y-1.5">
+        <div className="rounded-md border border-sidebar-border bg-white/85 p-1.5 space-y-1.5">
+          <div className="flex items-center gap-1">
+            <Select value={activeProjectId} onValueChange={onSelectProject}>
+              <SelectTrigger className="h-7 text-[11px] font-semibold bg-white border-border flex-1 min-w-0">
+                <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0 mr-1" />
+                <SelectValue placeholder="选择项目" />
+              </SelectTrigger>
+              <SelectContent>
+                {projects.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name} ({p.id === '1' ? '#1' : p.id.slice(0, 8)})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7 shrink-0"
+              title="新建项目"
+              onClick={() => setCreatingProj((v) => !v)}
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-primary" />
+            </Button>
+            {activeProjectId !== '1' && (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0 text-muted-foreground hover:text-destructive"
+                title="删除当前项目"
+                onClick={() => void onDeleteProject(activeProjectId)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
+          <div className="px-1 flex items-center justify-between text-[10px] text-muted-foreground font-mono">
+            <span className="truncate">token: {activeProject?.project_token || `phc_${activeProjectId}`}</span>
+            <span>{activeProject?.event_count ?? 0} ev</span>
+          </div>
+          {creatingProj && (
+            <form onSubmit={handleSubmitNewProject} className="flex items-center gap-1 pt-1 border-t border-border">
+              <Input
+                value={newProjName}
+                onChange={(e) => setNewProjName(e.target.value)}
+                placeholder="新项目名称..."
+                className="h-6 text-[11px] px-2"
+                required
+              />
+              <Button type="submit" size="sm" className="h-6 px-2 text-[10px]" disabled={projBusy}>
+                创建
+              </Button>
+            </form>
+          )}
         </div>
       </div>
 
@@ -294,7 +369,9 @@ export function AppShell({
               <Menu className="h-4 w-4" />
             </Button>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground min-w-0">
-              <span className="hidden sm:inline font-medium text-foreground/75">CloudNote</span>
+              <span className="hidden sm:inline font-medium text-foreground/75 truncate max-w-[140px]">
+                {activeProject?.name || 'CloudNote'}
+              </span>
               <ChevronRight className="hidden sm:inline h-3.5 w-3.5 opacity-60" />
               <span className="font-semibold text-foreground truncate">{activeItem.label}</span>
               {activeItem.subtitle && activeItem.subtitle !== activeItem.label && (
