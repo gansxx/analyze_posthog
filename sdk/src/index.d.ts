@@ -2,6 +2,7 @@ export interface AnalyticsClientOptions {
   endpoint: string
   appId?: string
   projectId?: string
+  projectToken?: string
   apiKey?: string
   distinctId?: string
   fetch?: typeof fetch

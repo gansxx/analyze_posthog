@@ -860,8 +860,8 @@ test('surveys & passive MCP demand repository: lifecycle, conflict lock, owner c
     const addr = server.address()
     const baseUrl = `http://127.0.0.1:${addr.port}`
 
-    async function callMcp(method, params, apiKey = 'test-mcp-key') {
-        const res = await fetch(`${baseUrl}/mcp`, {
+    async function callMcp(method, params, apiKey = 'test-mcp-key', route = '/mcp/surveys') {
+        const res = await fetch(`${baseUrl}${route}`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -873,17 +873,24 @@ test('surveys & passive MCP demand repository: lifecycle, conflict lock, owner c
     }
 
     try {
-        // 1. /mcp requires API key
+        // 1. /mcp/surveys and /mcp require API key
         const unauthMcp = await callMcp('tools/list', undefined, '')
         assert.equal(unauthMcp.status, 401)
+        const unauthHub = await callMcp('tools/list', undefined, '', '/mcp')
+        assert.equal(unauthHub.status, 401)
 
-        // 2. initialize + tools/list
+        // 2. initialize + tools/list on /mcp/surveys and /mcp hub
         const initRes = await callMcp('initialize', { protocolVersion: '2025-03-26' })
         assert.equal(initRes.status, 200)
         assert.equal(initRes.body.result.serverInfo.name, 'posthog-survey-demand-mcp')
 
         const listToolsRes = await callMcp('tools/list')
         assert.equal(listToolsRes.body.result.tools.length, 7)
+
+        const hubInitRes = await callMcp('initialize', { protocolVersion: '2025-03-26' }, 'test-mcp-key', '/mcp')
+        assert.equal(hubInitRes.body.result.serverInfo.name, 'posthog-platform-mcp')
+        const hubToolsRes = await callMcp('tools/list', undefined, 'test-mcp-key', '/mcp')
+        assert.equal(hubToolsRes.body.result.tools.length, 14)
 
         // 3. Submit survey response via REST (creates pending demand + emits $survey_sent)
         const submitRes = await fetch(`${baseUrl}/api/surveys/responses`, {
@@ -1075,6 +1082,214 @@ test('multi-project isolation: separate buckets for events, sessions, heatmaps, 
             headers: { 'X-API-Key': 'proj-test-key' },
         })
         assert.equal(del2.status, 200)
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('multi-route MCP v2: create_project key issuance, privilege separation, key rotation, and PostHog-style filtering', async () => {
+    const { createServerProxyHandler } = await import('../sdk/dist/index.js')
+    const server = createDemoServer({
+        mcpApiKey: 'ctrl-mcp-key',
+        ingestApiKey: 'global-ingest-key',
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+
+    async function callMcp(path, method, params, apiKey = 'ctrl-mcp-key', extraHeaders = {}) {
+        const res = await fetch(`${baseUrl}${path}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(apiKey ? { 'X-API-Key': apiKey } : {}),
+                ...extraHeaders,
+            },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, ...(params ? { params } : {}) }),
+        })
+        return { status: res.status, body: await res.json() }
+    }
+
+    try {
+        // 1. /mcp/projects advertises posthog-project-mcp and 6 tools
+        const initProj = await callMcp('/mcp/projects', 'initialize', { protocolVersion: '2025-03-26' })
+        assert.equal(initProj.body.result.serverInfo.name, 'posthog-project-mcp')
+        const projTools = await callMcp('/mcp/projects', 'tools/list')
+        assert.equal(projTools.body.result.tools.length, 6)
+        assert.ok(projTools.body.result.tools.some((t) => t.name === 'create_project'))
+
+        // 2. GET /mcp returns discovery manifest; SSE Accept returns 405
+        const discRes = await fetch(`${baseUrl}/mcp`, { headers: { 'X-API-Key': 'ctrl-mcp-key' } })
+        assert.equal(discRes.status, 200)
+        const discJson = await discRes.json()
+        assert.equal(discJson.serverInfo.name, 'posthog-platform-mcp')
+        assert.ok(discJson.availableRoutes.includes('/mcp/projects'))
+        assert.ok(discJson.availableRoutes.includes('/mcp/surveys'))
+
+        const sseRes = await fetch(`${baseUrl}/mcp`, {
+            headers: { 'X-API-Key': 'ctrl-mcp-key', Accept: 'text/event-stream' },
+        })
+        assert.equal(sseRes.status, 405)
+
+        // 3. create_project issues one-time phk_... key, creates default survey, and omits secrets from snippets & project record
+        const createRes = await callMcp('/mcp/projects', 'tools/call', {
+            name: 'create_project',
+            arguments: {
+                name: 'Acme Web App',
+                app_id: 'acme-web',
+                github_repo: 'gansxx/acme-web',
+                description: 'AI-onboarded project',
+            },
+        })
+        assert.equal(createRes.body.result.isError, false)
+        const created = createRes.body.result.structuredContent
+        const projectId = created.project.id
+        const issuedKey = created.credentials.ingest_api_key
+        assert.ok(projectId && projectId !== '1')
+        assert.ok(issuedKey.startsWith('phk_'))
+        assert.ok(created.project.project_token.startsWith('phc_'))
+        assert.equal(created.project.api_key_hash, undefined)
+        assert.equal(created.project.has_api_key, true)
+        assert.equal(created.survey.app_id, 'acme-web')
+        assert.equal(created.survey.github_repo, 'gansxx/acme-web')
+        assert.ok(!created.integration.frontend_snippet.includes(issuedKey))
+        assert.ok(!created.integration.proxy_snippet.includes(issuedKey))
+
+        // 4. list_projects and GET /api/projects never leak plaintext key or hash
+        const listMcp = await callMcp('/mcp/projects', 'tools/call', { name: 'list_projects', arguments: {} })
+        const listJsonStr = JSON.stringify(listMcp.body.result.structuredContent)
+        assert.ok(!listJsonStr.includes(issuedKey))
+        assert.ok(!listJsonStr.includes('api_key_hash'))
+
+        const restList = await (await fetch(`${baseUrl}/api/projects`, { headers: { 'X-API-Key': 'ctrl-mcp-key' } })).text()
+        assert.ok(!restList.includes(issuedKey))
+        assert.ok(!restList.includes('api_key_hash'))
+
+        // 5. Project key auto-routes /api/capture without X-Project-Id
+        const capRes = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-API-Key': issuedKey,
+            },
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$pageview',
+                        distinct_id: 'acme_user_1',
+                        properties: { $current_url: 'https://acme.example.com/', $session_id: '0193a200-0001-7000-8000-000000000001' },
+                    },
+                ],
+            }),
+        })
+        assert.equal(capRes.status, 200)
+        const capData = await capRes.json()
+        assert.equal(capData.project_id, projectId)
+
+        // Verify via /mcp/analytics get_project_metrics
+        const metricsRes = await callMcp('/mcp/analytics', 'tools/call', {
+            name: 'get_project_metrics',
+            arguments: { project_id: projectId },
+        })
+        assert.equal(metricsRes.body.result.isError, false)
+        assert.equal(metricsRes.body.result.structuredContent.metrics.overview.totalEvents, 1)
+
+        // 6. Mismatched X-Project-Id with project key -> 403
+        const crossProjRes = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-API-Key': issuedKey,
+                'X-Project-Id': '1',
+            },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'attacker' }),
+        })
+        assert.equal(crossProjRes.status, 403)
+
+        // 7. Privilege separation: project key cannot access /mcp or /api/projects
+        const projKeyOnMcp = await callMcp('/mcp', 'tools/list', undefined, issuedKey)
+        assert.equal(projKeyOnMcp.status, 401)
+        const projKeyOnProjects = await fetch(`${baseUrl}/api/projects`, {
+            headers: { 'X-API-Key': issuedKey },
+        })
+        assert.equal(projKeyOnProjects.status, 401)
+
+        // 8. SDK createServerProxyHandler without projectId does NOT inject project_id=1
+        const proxyHandler = createServerProxyHandler({
+            targetBaseUrl: baseUrl,
+            apiKey: issuedKey,
+        })
+        const proxiedRes = await proxyHandler(
+            new Request('https://app.example.com/api/analytics-proxy/api/capture', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    batch: [
+                        {
+                            event: '$pageview',
+                            distinct_id: 'acme_user_2',
+                            properties: { $current_url: 'https://acme.example.com/pricing', $session_id: '0193a200-0002-7000-8000-000000000002' },
+                        },
+                    ],
+                }),
+            }),
+            '/api/capture'
+        )
+        assert.equal(proxiedRes.status, 200)
+        const proxiedJson = await proxiedRes.json()
+        assert.equal(proxiedJson.project_id, projectId)
+
+        // 9. rotate_project_key invalidates old key and activates new key
+        const rotateRes = await callMcp('/mcp/projects', 'tools/call', {
+            name: 'rotate_project_key',
+            arguments: { project_id: projectId },
+        })
+        assert.equal(rotateRes.body.result.isError, false)
+        const newKey = rotateRes.body.result.structuredContent.credentials.ingest_api_key
+        assert.ok(newKey.startsWith('phk_') && newKey !== issuedKey)
+
+        const oldKeyCap = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': issuedKey },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'old_key' }),
+        })
+        assert.equal(oldKeyCap.status, 401)
+
+        const newKeyCap = await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-API-Key': newKey },
+            body: JSON.stringify({ event: '$pageview', distinct_id: 'new_key' }),
+        })
+        assert.equal(newKeyCap.status, 200)
+
+        // 10. PostHog-style filtering: ?features=workspace, ?features=surveys&readonly=true, X-PostHog-Read-Only, ?tools=
+        const wsTools = await callMcp('/mcp?features=workspace', 'tools/list')
+        assert.equal(wsTools.body.result.tools.length, 6)
+
+        const roSurveyTools = await callMcp('/mcp?features=surveys&readonly=true', 'tools/list')
+        assert.equal(roSurveyTools.body.result.tools.length, 3)
+        const blockedClaim = await callMcp('/mcp?features=surveys&readonly=true', 'tools/call', {
+            name: 'claim_demand',
+            arguments: { demand_id: 'dem_fake', agent_id: 'a1' },
+        })
+        assert.equal(blockedClaim.body.result.isError, true)
+        assert.ok(blockedClaim.body.result.content[0].text.includes('READ_ONLY_MODE'))
+
+        const headerRoCreate = await callMcp(
+            '/mcp/projects',
+            'tools/call',
+            { name: 'create_project', arguments: { name: 'Blocked' } },
+            'ctrl-mcp-key',
+            { 'X-PostHog-Read-Only': 'true' }
+        )
+        assert.equal(headerRoCreate.body.result.isError, true)
+        assert.ok(headerRoCreate.body.result.content[0].text.includes('READ_ONLY_MODE'))
+
+        const explicitTools = await callMcp('/mcp?tools=create_project,get_project_metrics', 'tools/list')
+        assert.deepEqual(
+            explicitTools.body.result.tools.map((t) => t.name).sort(),
+            ['create_project', 'get_project_metrics']
+        )
     } finally {
         await new Promise((resolve) => server.close(resolve))
     }

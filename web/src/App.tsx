@@ -26,6 +26,11 @@ export function App() {
   const [pathname, setPathname] = useState(() => window.location.pathname || '/')
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [activeProjectId, setActiveProjectIdState] = useState<string>(() => getActiveProjectId())
+  const [lastIssuedKey, setLastIssuedKey] = useState<{
+    projectId: string
+    projectName: string
+    apiKey: string
+  } | null>(null)
 
   const loadProjects = useCallback(async () => {
     const res = await apiFetch('/api/projects')
@@ -82,6 +87,13 @@ export function App() {
     if (data?.project?.id) {
       setActiveProjectId(data.project.id)
       setActiveProjectIdState(data.project.id)
+      if (data.api_key) {
+        setLastIssuedKey({
+          projectId: data.project.id,
+          projectName: data.project.name || name,
+          apiKey: data.api_key,
+        })
+      }
     }
     await loadProjects()
   }
@@ -149,6 +161,8 @@ export function App() {
       onSelectProject={handleSelectProject}
       onCreateProject={handleCreateProject}
       onDeleteProject={handleDeleteProject}
+      lastIssuedKey={lastIssuedKey}
+      onDismissIssuedKey={() => setLastIssuedKey(null)}
       onNavigate={navigate}
     >
       {renderPage()}

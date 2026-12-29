@@ -347,6 +347,10 @@ export interface ProjectRecord {
   project_token: string
   app_id: string
   description?: string
+  api_key_id?: string | null
+  api_key_preview?: string | null
+  api_key_created_at?: string | null
+  has_api_key?: boolean
   created_at: string
   updated_at: string
   event_count?: number

@@ -1,17 +1,38 @@
 {
   "mcpServers": {
-    "posthog-survey-demands-http": {
+    "posthog-platform-mcp": {
       "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp",
       "headers": {
-        "X-API-Key": "<YOUR_INGEST_API_KEY>"
+        "X-API-Key": "<YOUR_MCP_OR_INGEST_API_KEY>"
       }
     },
-    "posthog-survey-demands-stdio": {
+    "posthog-project-onboarding-mcp": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp/projects",
+      "headers": {
+        "X-API-Key": "<YOUR_MCP_OR_INGEST_API_KEY>"
+      }
+    },
+    "posthog-survey-demands-mcp": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp/surveys",
+      "headers": {
+        "X-API-Key": "<YOUR_MCP_OR_INGEST_API_KEY>"
+      }
+    },
+    "posthog-readonly-analytics-mcp": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp?features=projects,analytics&readonly=true",
+      "headers": {
+        "X-API-Key": "<YOUR_MCP_OR_INGEST_API_KEY>"
+      }
+    },
+    "posthog-platform-stdio": {
       "command": "node",
-      "args": ["G:/Project/web_mix_project/analyze_posthog/mcp/survey-mcp-server.js"],
+      "args": [
+        "G:/Project/web_mix_project/analyze_posthog/mcp/posthog-mcp-server.js",
+        "--route=hub"
+      ],
       "env": {
         "POSTHOG_BASE_URL": "https://posthog-web-analytics-154630058653.us-central1.run.app",
-        "POSTHOG_API_KEY": "<YOUR_INGEST_API_KEY>"
+        "POSTHOG_API_KEY": "<YOUR_MCP_OR_INGEST_API_KEY>"
       }
     }
   }

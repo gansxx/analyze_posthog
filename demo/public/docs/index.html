@@ -54,10 +54,13 @@
               <tr><td><code>/dashboard</code></td><td>Google OAuth / 邮箱密码 (<code>cf-d1-auth</code>)</td><td>PostHog 风格亮色分析控制台</td></tr>
               <tr><td><code>/surveys</code></td><td>Google OAuth / 邮箱密码</td><td>Survey 问卷管理与被动需求仓库</td></tr>
               <tr><td><code>/testing</code></td><td>Google OAuth / 邮箱密码</td><td>交互沙盒、Seed/Reset、GCP 测试与 Survey/MCP Demo</td></tr>
-              <tr><td><code>POST /api/capture</code></td><td><code>X-API-Key</code> (S2S)</td><td>采集网页分析事件，支持 <code>project_id</code> 隔离</td></tr>
+              <tr><td><code>POST /api/capture</code></td><td><code>X-API-Key</code> (项目级 <code>phk_...</code> 或全局)</td><td>采集网页分析事件，支持按 Key 自动隔离或 <code>project_id</code> 隔离</td></tr>
               <tr><td><code>GET /api/surveys/active</code></td><td>公开读取</td><td>供前端 SDK 拉取指定 <code>app_id</code> 的激活问卷</td></tr>
-              <tr><td><code>POST /api/surveys/responses</code></td><td><code>X-API-Key</code> (S2S)</td><td>提交用户反馈，生成 <code>pending</code> 需求并上报 <code>$survey_sent</code></td></tr>
-              <tr><td><code>POST /mcp</code></td><td><code>X-API-Key</code></td><td>Streamable HTTP JSON-RPC 2.0 MCP 端点</td></tr>
+              <tr><td><code>POST /api/surveys/responses</code></td><td><code>X-API-Key</code> (项目级 <code>phk_...</code> 或全局)</td><td>提交用户反馈，生成 <code>pending</code> 需求并上报 <code>$survey_sent</code></td></tr>
+              <tr><td><code>POST /mcp</code></td><td><code>X-API-Key</code> (控制面)</td><td>多路由 MCP 聚合入口（<code>posthog-platform-mcp</code>，支持 <code>?features=</code> / <code>?tools=</code> / <code>?readonly=true</code>）</td></tr>
+              <tr><td><code>POST /mcp/projects</code></td><td><code>X-API-Key</code> (控制面)</td><td>项目生命周期与 <code>create_project</code> 动态发 Key 路由</td></tr>
+              <tr><td><code>POST /mcp/surveys</code></td><td><code>X-API-Key</code> (控制面)</td><td>Survey 需求仓库被动消费路由（兼容原 <code>/mcp</code> 7 工具）</td></tr>
+              <tr><td><code>POST /mcp/analytics</code></td><td><code>X-API-Key</code> (控制面)</td><td>只读指标查询路由（接入验收）</td></tr>
               <tr><td><code>/sdk/posthog-stateless-sdk.js</code></td><td>公开静态资源</td><td>零依赖浏览器 + S2S 代理 ESM SDK</td></tr>
               <tr><td><code>/docs</code></td><td>公开静态资源</td><td>本文档站</td></tr>
             </tbody>
@@ -95,8 +98,8 @@ ph.captureWebVitals({ lcp: 1120, fcp: 480, inp: 45, cls: 0.02 })</code></pre></d
 
 const forward = createServerProxyHandler({
   targetBaseUrl: 'https://posthog-web-analytics-154630058653.us-central1.run.app',
-  apiKey: process.env.POSTHOG_INGEST_API_KEY,
-  projectId: '1',
+  apiKey: process.env.POSTHOG_INGEST_API_KEY, // 推荐：create_project 签发的项目级 phk_... Key
+  // 使用项目级 phk_... Key 时可省略 projectId，服务端自动路由并锁定对应项目
 })
 
 // 路由映射示例：
@@ -104,7 +107,7 @@ const forward = createServerProxyHandler({
 // POST /api/analytics-proxy/api/replay/capture    -> forward(request, '/api/replay/capture')
 // GET  /api/analytics-proxy/api/surveys/active    -> forward(request, '/api/surveys/active')
 // POST /api/analytics-proxy/api/surveys/responses -> forward(request, '/api/surveys/responses')</code></pre></div>
-        <p>多项目隔离支持通过以下任意方式传递 <code>project_id</code>：HTTP Header <code>X-Project-Id</code>、Query 参数 <code>?project_id=2</code>，或请求体 JSON 字段 <code>project_id</code>。项目列表可通过 <code>GET/POST/PATCH/DELETE /api/projects</code> 管理。</p>
+        <p>使用<strong>项目级 <code>phk_...</code> Key</strong> 时，服务端自动绑定并锁定对应 <code>project_id</code>（传入不匹配的 <code>X-Project-Id</code> 会返回 403，且无法调用 <code>/mcp*</code> 控制面）；使用全局 <code>INGEST_API_KEY</code> 时可通过 <code>X-Project-Id</code> / <code>?project_id=</code> / Body <code>project_id</code> 指定项目。项目及 Key 轮换可通过 <code>GET/POST/PATCH/DELETE /api/projects</code> 与 <code>POST /api/projects/:id/rotate-key</code> 管理。</p>
       </section>
 
       <section id="survey">
@@ -132,28 +135,72 @@ await ph.submitSurveyResponse({
       </section>
 
       <section id="mcp">
-        <h2>5. MCP 被动消费协议（External Agents）</h2>
-        <p>外部 Agent 自主决定何时轮询需求仓库，通过 <strong>Streamable HTTP</strong>（<code>POST /mcp</code>）或仓库内置的 <strong>Stdio Bridge</strong>（<code>mcp/survey-mcp-server.js</code>）调用工具：</p>
+        <h2>5. 多路由 MCP 平台（Projects · Surveys · Analytics）</h2>
+        <p>参考 PostHog 官方 MCP 设计，平台将原单用途 <code>/mcp</code> 升级为<strong>多路由模块化 MCP</strong>，支持 <code>?features=</code>、<code>?tools=</code>、<code>?readonly=true</code>（或 <code>X-PostHog-Read-Only: true</code>）以及 <code>X-Project-Id</code> 上下文钉住：</p>
+        <div class="card">
+          <table>
+            <thead><tr><th>路由</th><th>Server Name</th><th>默认特性</th><th>用途</th></tr></thead>
+            <tbody>
+              <tr><td><code>POST /mcp</code></td><td><code>posthog-platform-mcp</code></td><td><code>projects, surveys, analytics</code></td><td>聚合入口，配合 query 参数按需裁剪</td></tr>
+              <tr><td><code>POST /mcp/projects</code></td><td><code>posthog-project-mcp</code></td><td><code>projects</code></td><td>AI 动态建项与签发/轮换独立 <code>phk_...</code> Key</td></tr>
+              <tr><td><code>POST /mcp/surveys</code></td><td><code>posthog-survey-demand-mcp</code></td><td><code>surveys</code></td><td>外部 Agent 被动拉取、认领与回写 Survey 需求</td></tr>
+              <tr><td><code>POST /mcp/analytics</code></td><td><code>posthog-analytics-mcp</code></td><td><code>analytics</code></td><td>读取项目指标与验证 SDK 采集</td></tr>
+            </tbody>
+          </table>
+        </div>
         <div class="code-wrap"><pre><code>{
   "mcpServers": {
-    "posthog-survey-demands-http": {
+    "posthog-platform": {
       "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp",
       "headers": {
-        "X-API-Key": "&lt;YOUR_INGEST_API_KEY&gt;"
+        "X-API-Key": "&lt;YOUR_MCP_OR_INGEST_API_KEY&gt;"
       }
     },
-    "posthog-survey-demands-stdio": {
+    "posthog-projects": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp/projects",
+      "headers": {
+        "X-API-Key": "&lt;YOUR_MCP_OR_INGEST_API_KEY&gt;"
+      }
+    },
+    "posthog-survey-demands": {
+      "url": "https://posthog-web-analytics-154630058653.us-central1.run.app/mcp/surveys",
+      "headers": {
+        "X-API-Key": "&lt;YOUR_MCP_OR_INGEST_API_KEY&gt;"
+      }
+    },
+    "posthog-platform-stdio": {
       "command": "node",
-      "args": ["G:/Project/web_mix_project/analyze_posthog/mcp/survey-mcp-server.js"],
+      "args": ["G:/Project/web_mix_project/analyze_posthog/mcp/posthog-mcp-server.js", "--route=hub"],
       "env": {
         "POSTHOG_BASE_URL": "https://posthog-web-analytics-154630058653.us-central1.run.app",
-        "POSTHOG_API_KEY": "&lt;YOUR_INGEST_API_KEY&gt;"
+        "POSTHOG_API_KEY": "&lt;YOUR_MCP_OR_INGEST_API_KEY&gt;"
       }
     }
   }
 }</code></pre></div>
 
-        <h3>被动消费状态机与 7 个 MCP 工具</h3>
+        <h3>AI 动态建项与接入 SDK 工作流（<code>/mcp/projects</code>）</h3>
+        <ol>
+          <li>调用 <code>create_project({ name, app_id, description, github_repo? })</code>，一次性获取 <code>project</code>、独立项目级密钥 <code>credentials.ingest_api_key</code>（<code>phk_...</code>）及不含明文密钥的接入模板。</li>
+          <li>将 <code>phk_...</code> 存入目标应用后端 Secret / 环境变量（<strong>严禁写入前端或提交仓库</strong>）。</li>
+          <li>后端配置 <code>createServerProxyHandler</code>，前端配置 <code>createAnalyticsClient</code> 指向该代理。</li>
+          <li>调用 <code>get_project_metrics({ project_id })</code> 验证新项目已收到事件上报。</li>
+        </ol>
+
+        <h3><code>/mcp/projects</code> 工具（6 个）</h3>
+        <table>
+          <thead><tr><th>工具名</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>create_project</code></td><td>创建隔离项目、签发一次性 <code>phk_...</code> Key、可选绑定默认 Survey 并返回无密钥代码模板</td></tr>
+            <tr><td><code>list_projects</code></td><td>列出项目及遥测计数（仅展示脱敏预览，不返回明文 Key 或哈希）</td></tr>
+            <tr><td><code>get_project</code></td><td>获取单个项目详情（默认取 pinned <code>X-Project-Id</code> 或 <code>1</code>）</td></tr>
+            <tr><td><code>update_project</code></td><td>更新项目元数据（<code>name</code> / <code>slug</code> / <code>app_id</code> / <code>description</code>）</td></tr>
+            <tr><td><code>rotate_project_key</code></td><td>轮换项目 <code>phk_...</code> 密钥并立即使旧密钥失效</td></tr>
+            <tr><td><code>delete_project</code></td><td>删除非默认项目并清理内存桶（项目 <code>1</code> 受保护）</td></tr>
+          </tbody>
+        </table>
+
+        <h3><code>/mcp/surveys</code> 被动消费工具（7 个）</h3>
         <table>
           <thead><tr><th>工具名</th><th>说明</th></tr></thead>
           <tbody>
@@ -164,6 +211,14 @@ await ph.submitSurveyResponse({
             <tr><td><code>update_demand_status</code></td><td>推进状态 <code>in_progress → pr_opened → completed / rejected / failed</code> 并写入 <code>pr_url</code></td></tr>
             <tr><td><code>release_demand</code></td><td>释放未完成需求回到 <code>pending</code> 队列</td></tr>
             <tr><td><code>create_survey_demand</code></td><td>通过 MCP 直接录入一条需求（可用于自动化测试）</td></tr>
+          </tbody>
+        </table>
+
+        <h3><code>/mcp/analytics</code> 工具（1 个）</h3>
+        <table>
+          <thead><tr><th>工具名</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td><code>get_project_metrics</code></td><td>读取指定项目的总览指标、渠道分布、漏斗、Web Vitals 与录屏摘要</td></tr>
           </tbody>
         </table>
       </section>

@@ -12,7 +12,10 @@
     "dev:web": "npm --prefix web run dev",
     "test": "node --test test/core.test.js",
     "demo": "node demo/server.js",
-    "mcp": "node mcp/survey-mcp-server.js"
+    "mcp": "node mcp/posthog-mcp-server.js",
+    "mcp:hub": "node mcp/posthog-mcp-server.js --route=hub",
+    "mcp:projects": "node mcp/posthog-mcp-server.js --route=projects",
+    "mcp:surveys": "node mcp/posthog-mcp-server.js --route=surveys"
   },
   "engines": {
     "node": ">=20.0.0"

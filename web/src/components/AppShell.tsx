@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react'
-import { BookOpen, ChevronRight, FolderPlus, LogOut, Menu, Search, Trash2, X } from 'lucide-react'
+import { BookOpen, Check, ChevronRight, Copy, FolderPlus, LogOut, Menu, Search, Trash2, X } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -22,6 +22,8 @@ interface AppShellProps {
   onSelectProject: (projectId: string) => void
   onCreateProject: (name: string) => Promise<void>
   onDeleteProject: (projectId: string) => Promise<void>
+  lastIssuedKey?: { projectId: string; projectName: string; apiKey: string } | null
+  onDismissIssuedKey?: () => void
   onNavigate: (path: string) => void
   headerActions?: React.ReactNode
   children: React.ReactNode
@@ -36,6 +38,8 @@ export function AppShell({
   onSelectProject,
   onCreateProject,
   onDeleteProject,
+  lastIssuedKey,
+  onDismissIssuedKey,
   onNavigate,
   headerActions,
   children,
@@ -45,6 +49,7 @@ export function AppShell({
   const [creatingProj, setCreatingProj] = useState(false)
   const [newProjName, setNewProjName] = useState('')
   const [projBusy, setProjBusy] = useState(false)
+  const [copiedIssuedKey, setCopiedIssuedKey] = useState(false)
 
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0]
 
@@ -153,6 +158,46 @@ export function AppShell({
             <span className="truncate">token: {activeProject?.project_token || `phc_${activeProjectId}`}</span>
             <span>{activeProject?.event_count ?? 0} ev</span>
           </div>
+          {activeProject?.api_key_preview && (
+            <div className="px-1 text-[10px] text-muted-foreground font-mono truncate">
+              key: {activeProject.api_key_preview}
+            </div>
+          )}
+          {lastIssuedKey && (
+            <div className="rounded border border-amber-300 bg-amber-50 p-1.5 space-y-1 text-[10px] text-amber-950">
+              <div className="flex items-center justify-between gap-1 font-semibold">
+                <span className="truncate">一次性密钥（{lastIssuedKey.projectName}）</span>
+                <button
+                  type="button"
+                  onClick={() => onDismissIssuedKey?.()}
+                  className="text-amber-700 hover:text-amber-950"
+                  aria-label="关闭密钥提示"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+              <div className="flex items-center gap-1">
+                <code className="flex-1 truncate rounded bg-white/90 px-1 py-0.5 font-mono text-[9px] border border-amber-200">
+                  {lastIssuedKey.apiKey}
+                </code>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  className="h-5 w-5 shrink-0 border-amber-300 bg-white"
+                  title="复制密钥"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(lastIssuedKey.apiKey)
+                    setCopiedIssuedKey(true)
+                    setTimeout(() => setCopiedIssuedKey(false), 1500)
+                  }}
+                >
+                  {copiedIssuedKey ? <Check className="h-2.5 w-2.5 text-emerald-600" /> : <Copy className="h-2.5 w-2.5" />}
+                </Button>
+              </div>
+              <div className="text-[9px] text-amber-800 leading-tight">请立即保存到后端 Secret，关闭后不再显示。</div>
+            </div>
+          )}
           {creatingProj && (
             <form onSubmit={handleSubmitNewProject} className="flex items-center gap-1 pt-1 border-t border-border">
               <Input

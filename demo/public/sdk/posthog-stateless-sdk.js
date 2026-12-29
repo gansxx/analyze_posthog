@@ -18,7 +18,8 @@ function randomId(prefix = 'id') {
 export function createAnalyticsClient(options = {}) {
     const endpoint = String(options.endpoint || '').trim().replace(/\/+$/, '')
     const appId = String(options.appId || 'default-app').trim()
-    const projectId = String(options.projectId || '1').trim()
+    const projectId = options.projectId !== undefined && options.projectId !== null ? String(options.projectId).trim() : ''
+    const projectToken = options.projectToken ? String(options.projectToken).trim() : ''
     const apiKey = options.apiKey ? String(options.apiKey).trim() : ''
     const fetchImpl = options.fetch || (typeof fetch !== 'undefined' ? fetch.bind(globalThis) : null)
 
@@ -52,7 +53,9 @@ export function createAnalyticsClient(options = {}) {
     function buildHeaders() {
         const headers = {
             'Content-Type': 'application/json',
-            'X-Project-Id': projectId,
+        }
+        if (projectId) {
+            headers['X-Project-Id'] = projectId
         }
         if (apiKey) {
             headers['X-API-Key'] = apiKey
@@ -71,7 +74,7 @@ export function createAnalyticsClient(options = {}) {
                   : ''
 
         const payload = {
-            project_id: projectId,
+            ...(projectId ? { project_id: projectId } : {}),
             batch: [
                 {
                     event,
@@ -85,6 +88,7 @@ export function createAnalyticsClient(options = {}) {
                         $referrer: referrer,
                         $lib: 'posthog-stateless-sdk',
                         $app_id: appId,
+                        ...(projectToken ? { $project_token: projectToken } : {}),
                         ...properties,
                     },
                 },
@@ -328,21 +332,25 @@ export function createAnalyticsClient(options = {}) {
 export function createServerProxyHandler(config = {}) {
     const targetBaseUrl = String(config.targetBaseUrl || '').trim().replace(/\/+$/, '')
     const apiKey = String(config.apiKey || '').trim()
-    const defaultProjectId = String(config.projectId || '1').trim()
+    const defaultProjectId = config.projectId !== undefined && config.projectId !== null ? String(config.projectId).trim() : ''
 
     return async function forwardRequest(request, routePath) {
         const method = request.method || 'GET'
         const incomingUrl = new URL(request.url)
         const targetUrl = new URL(`${targetBaseUrl}${routePath}`)
         incomingUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v))
-        if (!targetUrl.searchParams.has('project_id')) {
-            targetUrl.searchParams.set('project_id', defaultProjectId)
+
+        const resolvedProjectId = request.headers.get('x-project-id')?.trim() || defaultProjectId
+        if (resolvedProjectId && !targetUrl.searchParams.has('project_id')) {
+            targetUrl.searchParams.set('project_id', resolvedProjectId)
         }
 
         const headers = new Headers({
             'X-API-Key': apiKey,
-            'X-Project-Id': request.headers.get('x-project-id') || defaultProjectId,
         })
+        if (resolvedProjectId) {
+            headers.set('X-Project-Id', resolvedProjectId)
+        }
         const body = method === 'GET' || method === 'HEAD' ? undefined : await request.text()
         if (body) headers.set('Content-Type', 'application/json')
 

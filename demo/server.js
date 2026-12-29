@@ -4,10 +4,10 @@ import { dirname, extname, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
-    DEMAND_STATUSES,
     aggregateSessions,
     buildSessionReplayBlock,
     computeDashboardMetrics,
+    createMcpRouter,
     createProjectStore,
     createSurveyStore,
     decompressReplayBlock,
@@ -168,22 +168,58 @@ export function createDemoServer(options = {}) {
     }
 
     async function requireIngestAuth(req, res, body) {
-        if (!ingestApiKey) return true
+        await ensureProjectStateLoaded()
         const headerKey = extractBearerOrHeaderToken(req, ['x-api-key'])
         const bodyKey = typeof body?.api_key === 'string' ? body.api_key.trim() : ''
-        if (safeTokenEqual(headerKey, ingestApiKey) || safeTokenEqual(bodyKey, ingestApiKey)) {
-            return true
+        const candidateKeys = [headerKey, bodyKey].filter(Boolean)
+
+        for (const candidate of candidateKeys) {
+            const matchedProject = projectStore.verifyProjectApiKey(candidate)
+            if (matchedProject) {
+                return { ok: true, mode: 'project_key', project: matchedProject }
+            }
         }
-        // Allow authenticated admin UI sessions to test capture in the sandbox
-        if (cfAuthEnabled) {
-            const adminAuth = await resolveAdminAuth(req)
-            if (adminAuth.ok) return true
+
+        if (ingestApiKey) {
+            if (safeTokenEqual(headerKey, ingestApiKey) || safeTokenEqual(bodyKey, ingestApiKey)) {
+                return { ok: true, mode: 'global_key', project: null }
+            }
+            // Allow authenticated admin UI sessions to test capture in the sandbox
+            if (cfAuthEnabled) {
+                const adminAuth = await resolveAdminAuth(req)
+                if (adminAuth.ok) return { ok: true, mode: 'admin_jwt', project: null }
+            }
+            sendJson(res, 401, {
+                ok: false,
+                error: 'Unauthorized: missing or invalid X-API-Key / api_key',
+            })
+            return { ok: false }
         }
-        sendJson(res, 401, {
-            ok: false,
-            error: 'Unauthorized: missing or invalid X-API-Key / api_key',
-        })
-        return false
+
+        // Open dev mode: still reject explicitly malformed/revoked phk_... project keys
+        if (candidateKeys.some((k) => k.startsWith('phk_'))) {
+            sendJson(res, 401, {
+                ok: false,
+                error: 'Unauthorized: invalid project API key',
+            })
+            return { ok: false }
+        }
+        return { ok: true, mode: 'open_dev', project: null }
+    }
+
+    function resolveAuthorizedProjectId(req, res, url, body, auth) {
+        const explicitId = resolveExplicitProjectId(req, url, body)
+        if (auth?.mode === 'project_key') {
+            if (explicitId && explicitId !== auth.project.id) {
+                sendJson(res, 403, {
+                    ok: false,
+                    error: `Forbidden: project API key is scoped to project "${auth.project.id}", cannot write to "${explicitId}"`,
+                })
+                return null
+            }
+            return auth.project.id
+        }
+        return explicitId || '1'
     }
 
     async function requireMcpOrAdminAuth(req, res) {
@@ -254,176 +290,6 @@ export function createDemoServer(options = {}) {
         return 400
     }
 
-    const MCP_TOOLS = [
-        {
-            name: 'list_survey_apps',
-            description: 'List all registered apps bound to GitHub repositories and their survey/demand queue counts.',
-            inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-        },
-        {
-            name: 'list_demands',
-            description: 'Passively pull user demands stored from surveys. Filter by app_id, status, or consumer_agent_id.',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    app_id: { type: 'string', description: 'Optional application ID filter (e.g. analyze-posthog)' },
-                    status: {
-                        type: 'string',
-                        enum: ['all', ...DEMAND_STATUSES],
-                        description: 'Filter by lifecycle status (default: all)',
-                    },
-                    consumer_agent_id: { type: 'string', description: 'Filter by agent that claimed the demand' },
-                    limit: { type: 'number', description: 'Max demands to return (default 50)' },
-                },
-            },
-        },
-        {
-            name: 'get_demand',
-            description: 'Fetch full details of a single demand including target github_repo, Q&A responses, PR info, and status history.',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    demand_id: { type: 'string', description: 'Demand identifier (dem_...)' },
-                },
-                required: ['demand_id'],
-            },
-        },
-        {
-            name: 'claim_demand',
-            description: 'Claim a pending demand for an external agent. Returns a unique claim_token and target github_repo so the agent can open a PR.',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    demand_id: { type: 'string', description: 'Demand identifier (dem_...)' },
-                    agent_id: { type: 'string', description: 'Unique identifier of the consuming agent' },
-                    agent_name: { type: 'string', description: 'Human-readable display name of the consuming agent' },
-                    lease_minutes: { type: 'number', description: 'Claim lease duration in minutes (5-1440, default 60)' },
-                },
-                required: ['demand_id', 'agent_id'],
-            },
-        },
-        {
-            name: 'update_demand_status',
-            description: 'Update demand lifecycle status (in_progress, pr_opened, completed, rejected, failed) and attach GitHub PR metadata.',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    demand_id: { type: 'string' },
-                    agent_id: { type: 'string', description: 'Must match the claiming agent_id' },
-                    claim_token: { type: 'string', description: 'Optional claim_token returned by claim_demand' },
-                    status: { type: 'string', enum: DEMAND_STATUSES },
-                    pr_url: { type: 'string' },
-                    pr_number: { type: 'number' },
-                    branch_name: { type: 'string' },
-                    commit_sha: { type: 'string' },
-                    note: { type: 'string' },
-                },
-                required: ['demand_id', 'agent_id', 'status'],
-            },
-        },
-        {
-            name: 'release_demand',
-            description: 'Release a claimed demand back to pending status so another agent can consume it.',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    demand_id: { type: 'string' },
-                    agent_id: { type: 'string' },
-                    reason: { type: 'string' },
-                },
-                required: ['demand_id', 'agent_id'],
-            },
-        },
-        {
-            name: 'create_survey_demand',
-            description: 'Submit a new demand directly into the Survey demand repository for a given app_id (and optional survey_id).',
-            inputSchema: {
-                type: 'object',
-                properties: {
-                    app_id: { type: 'string' },
-                    survey_id: { type: 'string' },
-                    github_repo: { type: 'string', description: 'Optional owner/repo if app_id is not yet bound' },
-                    title: { type: 'string' },
-                    summary: { type: 'string' },
-                    priority: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
-                    tags: { type: 'array', items: { type: 'string' } },
-                    distinct_id: { type: 'string' },
-                    responses: { type: 'array', items: { type: 'object' } },
-                },
-                required: ['app_id', 'title'],
-            },
-        },
-    ]
-
-    async function executeMcpTool(name, args = {}) {
-        await ensureSurveyStateLoaded()
-        switch (name) {
-            case 'list_survey_apps':
-                return { apps: surveyStore.listApps() }
-            case 'list_demands':
-                return {
-                    demands: surveyStore.listDemands({
-                        app_id: args.app_id,
-                        status: args.status,
-                        consumer_agent_id: args.consumer_agent_id,
-                        limit: args.limit ?? 50,
-                    }),
-                }
-            case 'get_demand': {
-                const demand = surveyStore.getDemand(args.demand_id)
-                if (!demand) {
-                    const err = new Error(`Demand not found: ${args.demand_id}`)
-                    err.code = 'NOT_FOUND'
-                    throw err
-                }
-                return { demand }
-            }
-            case 'claim_demand': {
-                const demand = surveyStore.claimDemand(args.demand_id, {
-                    agent_id: args.agent_id,
-                    agent_name: args.agent_name,
-                    lease_minutes: args.lease_minutes,
-                })
-                persistSurveyStateAsync()
-                return { demand }
-            }
-            case 'update_demand_status': {
-                const demand = surveyStore.updateDemandStatus(args.demand_id, args)
-                persistSurveyStateAsync()
-                return { demand }
-            }
-            case 'release_demand': {
-                const demand = surveyStore.releaseDemand(args.demand_id, args)
-                persistSurveyStateAsync()
-                return { demand }
-            }
-            case 'create_survey_demand': {
-                const result = surveyStore.submitResponse({
-                    app_id: args.app_id,
-                    survey_id: args.survey_id,
-                    github_repo: args.github_repo,
-                    title: args.title,
-                    summary: args.summary,
-                    priority: args.priority,
-                    tags: args.tags,
-                    distinct_id: args.distinct_id || 'mcp-client',
-                    responses: args.responses || [
-                        { question_id: 'q_title', answer: args.title },
-                        ...(args.summary ? [{ question_id: 'q_detail', answer: args.summary }] : []),
-                    ],
-                    metadata: { source: 'mcp' },
-                })
-                persistSurveyStateAsync()
-                return result
-            }
-            default: {
-                const err = new Error(`Unknown MCP tool: ${name}`)
-                err.code = 'UNKNOWN_TOOL'
-                throw err
-            }
-        }
-    }
-
     const projectStore = createProjectStore(options.initialProjectState || null)
     let projectStateLoadedFromGcs = Boolean(options.initialProjectState)
     let projectPersistPromise = null
@@ -461,7 +327,7 @@ export function createDemoServer(options = {}) {
     const projectBuckets = new Map()
     const cloudManager = createGcpCloudManager()
 
-    function resolveProjectId(req, url, body = null) {
+    function resolveExplicitProjectId(req, url, body = null) {
         const headerVal = req?.headers?.['x-project-id']
         const fromHeader = typeof headerVal === 'string' ? headerVal.trim() : ''
         const fromQuery = url?.searchParams?.get('project_id')?.trim() || ''
@@ -469,7 +335,11 @@ export function createDemoServer(options = {}) {
             body && body.project_id !== undefined && body.project_id !== null
                 ? String(body.project_id).trim()
                 : ''
-        return fromQuery || fromHeader || fromBody || '1'
+        return fromQuery || fromHeader || fromBody || ''
+    }
+
+    function resolveProjectId(req, url, body = null) {
+        return resolveExplicitProjectId(req, url, body) || '1'
     }
 
     function getBucket(projectId = '1') {
@@ -637,6 +507,49 @@ export function createDemoServer(options = {}) {
         }
     }
 
+    function getProjectStats(projectId = '1', { create = true } = {}) {
+        const key = String(projectId || '1').trim() || '1'
+        const b = create ? getBucket(key) : projectBuckets.get(key)
+        return {
+            event_count: b ? b.records.length : 0,
+            session_count: b ? getSessions(key).length : 0,
+            replay_count: b ? b.replayBlocksBySession.size : 0,
+            heatmap_count: b ? b.heatmapEvents.length : 0,
+        }
+    }
+
+    function getPublicBaseUrl(req) {
+        const configured = (options.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? '').trim().replace(/\/+$/, '')
+        if (configured) return configured
+        const proto = String(req?.headers?.['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http'
+        const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '127.0.0.1').split(',')[0].trim()
+        return `${proto}://${host}`
+    }
+
+    const mcpRouter = createMcpRouter({
+        projectStore,
+        surveyStore,
+        ensureProjectStateLoaded,
+        persistProjectStateAsync,
+        ensureSurveyStateLoaded,
+        persistSurveyStateAsync,
+        getProjectStats,
+        deleteProjectBucket: (pid) => projectBuckets.delete(String(pid || '')),
+        getPublicBaseUrl,
+        getDashboardMetrics: (projectId, opts = {}) => {
+            const bucket = getBucket(projectId)
+            return computeDashboardMetrics(
+                {
+                    events: getProcessedEvents(projectId),
+                    sessions: getSessions(projectId),
+                    heatmapEvents: bucket.heatmapEvents,
+                    recordings: listReplayMetadata(projectId),
+                },
+                opts
+            )
+        },
+    })
+
     const server = createServer(async (req, res) => {
         applySecurityHeaders(res, { cfAuthOrigin })
         try {
@@ -684,9 +597,10 @@ export function createDemoServer(options = {}) {
 
             if (req.method === 'POST' && pathname === '/api/capture') {
                 const body = await readJsonBody(req)
-                if (!(await requireIngestAuth(req, res, body))) return
-                await ensureProjectStateLoaded()
-                const projectId = resolveProjectId(req, url, body)
+                const auth = await requireIngestAuth(req, res, body)
+                if (!auth.ok) return
+                const projectId = resolveAuthorizedProjectId(req, res, url, body, auth)
+                if (!projectId) return
                 const bucket = getBucket(projectId)
                 const now = new Date()
 
@@ -716,9 +630,10 @@ export function createDemoServer(options = {}) {
 
             if (req.method === 'POST' && pathname === '/api/replay/capture') {
                 const body = await readJsonBody(req)
-                if (!(await requireIngestAuth(req, res, body))) return
-                await ensureProjectStateLoaded()
-                const projectId = resolveProjectId(req, url, body)
+                const auth = await requireIngestAuth(req, res, body)
+                if (!auth.ok) return
+                const projectId = resolveAuthorizedProjectId(req, res, url, body, auth)
+                if (!projectId) return
                 const rawBatch = Array.isArray(body.batch) ? body.batch : [body]
                 ingestReplaySnapshots(rawBatch, { projectId })
 
@@ -731,149 +646,42 @@ export function createDemoServer(options = {}) {
                 return
             }
 
-            if (pathname === '/mcp' && req.method === 'POST') {
+            if (pathname === '/mcp' || pathname.startsWith('/mcp/')) {
+                const ctx = mcpRouter.resolveMcpContext(req, url)
+                if (!ctx) {
+                    sendJson(res, 404, {
+                        ok: false,
+                        error: 'MCP route not found. Available routes: /mcp, /mcp/projects, /mcp/surveys, /mcp/analytics',
+                    })
+                    return
+                }
                 if (!(await requireMcpOrAdminAuth(req, res))) return
-                await ensureSurveyStateLoaded()
-                const rpc = await readJsonBody(req)
-                const isNotification = rpc?.id === undefined || rpc?.id === null
-                const id = rpc?.id ?? null
 
-                if (rpc?.method === 'notifications/initialized' || (isNotification && String(rpc?.method || '').startsWith('notifications/'))) {
-                    res.writeHead(202)
-                    res.end()
-                    return
-                }
-
-                if (rpc?.method === 'initialize') {
-                    sendJson(res, 200, {
-                        jsonrpc: '2.0',
-                        id,
-                        result: {
-                            protocolVersion: '2025-03-26',
-                            capabilities: {
-                                tools: { listChanged: false },
-                                resources: { subscribe: false, listChanged: false },
-                            },
-                            serverInfo: {
-                                name: 'posthog-survey-demand-mcp',
-                                version: '1.0.0',
-                            },
-                        },
-                    })
-                    return
-                }
-
-                if (rpc?.method === 'ping') {
-                    sendJson(res, 200, { jsonrpc: '2.0', id, result: {} })
-                    return
-                }
-
-                if (rpc?.method === 'tools/list') {
-                    sendJson(res, 200, {
-                        jsonrpc: '2.0',
-                        id,
-                        result: { tools: MCP_TOOLS },
-                    })
-                    return
-                }
-
-                if (rpc?.method === 'tools/call') {
-                    const toolName = rpc?.params?.name
-                    const toolArgs = rpc?.params?.arguments || {}
-                    try {
-                        const result = await executeMcpTool(toolName, toolArgs)
-                        sendJson(res, 200, {
-                            jsonrpc: '2.0',
-                            id,
-                            result: {
-                                content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
-                                structuredContent: result,
-                                isError: false,
-                            },
-                        })
-                    } catch (err) {
-                        sendJson(res, 200, {
-                            jsonrpc: '2.0',
-                            id,
-                            result: {
-                                content: [
-                                    {
-                                        type: 'text',
-                                        text: JSON.stringify({
-                                            ok: false,
-                                            code: err?.code || 'ERROR',
-                                            error: err instanceof Error ? err.message : String(err),
-                                        }),
-                                    },
-                                ],
-                                isError: true,
-                            },
-                        })
-                    }
-                    return
-                }
-
-                if (rpc?.method === 'resources/list') {
-                    sendJson(res, 200, {
-                        jsonrpc: '2.0',
-                        id,
-                        result: {
-                            resources: [
-                                {
-                                    uri: 'survey://apps',
-                                    name: 'Survey Bound Apps',
-                                    description: 'All app_id -> github_repo mappings and demand counters.',
-                                    mimeType: 'application/json',
-                                },
-                                {
-                                    uri: 'survey://demands/pending',
-                                    name: 'Pending Demands Queue',
-                                    description: 'All unclaimed pending user demands ready for external agents.',
-                                    mimeType: 'application/json',
-                                },
-                            ],
-                        },
-                    })
-                    return
-                }
-
-                if (rpc?.method === 'resources/read') {
-                    const uri = rpc?.params?.uri
-                    const payload =
-                        uri === 'survey://apps'
-                            ? { apps: surveyStore.listApps() }
-                            : uri === 'survey://demands/pending'
-                              ? { demands: surveyStore.listDemands({ status: 'pending' }) }
-                              : null
-                    if (!payload) {
-                        sendJson(res, 200, {
-                            jsonrpc: '2.0',
-                            id,
-                            error: { code: -32002, message: `Resource not found: ${uri}` },
-                        })
+                if (req.method === 'GET') {
+                    const accept = String(req.headers.accept || '').toLowerCase()
+                    if (accept.includes('text/event-stream')) {
+                        res.setHeader('Allow', 'POST, GET')
+                        sendJson(res, 405, { ok: false, error: 'SSE stream not supported on this stateless endpoint; use POST JSON-RPC.' })
                         return
                     }
-                    sendJson(res, 200, {
-                        jsonrpc: '2.0',
-                        id,
-                        result: {
-                            contents: [
-                                {
-                                    uri,
-                                    mimeType: 'application/json',
-                                    text: JSON.stringify(payload, null, 2),
-                                },
-                            ],
-                        },
-                    })
+                    sendJson(res, 200, mcpRouter.getDiscoveryManifest(ctx))
                     return
                 }
 
-                sendJson(res, 200, {
-                    jsonrpc: '2.0',
-                    id,
-                    error: { code: -32601, message: `Method not found: ${rpc?.method}` },
-                })
+                if (req.method === 'POST') {
+                    const rpc = await readJsonBody(req)
+                    const out = await mcpRouter.handleJsonRpc(rpc, ctx)
+                    if (out.status === 202 || out.body === null) {
+                        res.writeHead(202)
+                        res.end()
+                        return
+                    }
+                    sendJson(res, out.status, out.body)
+                    return
+                }
+
+                res.setHeader('Allow', 'POST, GET')
+                sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
                 return
             }
 
@@ -889,10 +697,17 @@ export function createDemoServer(options = {}) {
 
             if (req.method === 'POST' && pathname === '/api/surveys/responses') {
                 const body = await readJsonBody(req)
-                if (!(await requireIngestAuth(req, res, body))) return
+                const auth = await requireIngestAuth(req, res, body)
+                if (!auth.ok) return
+                const projectId = resolveAuthorizedProjectId(req, res, url, body, auth)
+                if (!projectId) return
                 await ensureSurveyStateLoaded()
                 try {
-                    const { demand, survey } = surveyStore.submitResponse(body)
+                    const submitInput =
+                        auth.mode === 'project_key' && !body.app_id && !body.survey_id
+                            ? { ...body, app_id: auth.project.app_id }
+                            : body
+                    const { demand, survey } = surveyStore.submitResponse(submitInput)
                     persistSurveyStateAsync()
                     // Emit standard PostHog $survey_sent event into analytics stream
                     ingestRawEvents(
@@ -911,9 +726,9 @@ export function createDemoServer(options = {}) {
                                 },
                             },
                         ],
-                        { now: new Date(), clientIp }
+                        { now: new Date(), clientIp, projectId }
                     )
-                    sendJson(res, 201, { ok: true, demand, survey })
+                    sendJson(res, 201, { ok: true, project_id: projectId, demand, survey })
                 } catch (err) {
                     sendJson(res, mapStoreErrorStatus(err), {
                         ok: false,
@@ -1093,10 +908,26 @@ export function createDemoServer(options = {}) {
                 if (req.method === 'POST' && pathname === '/api/projects') {
                     const body = await readJsonBody(req)
                     try {
-                        const project = projectStore.createProject(body)
+                        const { project, api_key } = projectStore.createProjectWithKey(body)
                         getBucket(project.id)
                         persistProjectStateAsync()
-                        sendJson(res, 201, { ok: true, project })
+                        sendJson(res, 201, { ok: true, project, api_key })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const rotateKeyMatch = pathname.match(/^\/api\/projects\/([^/]+)\/rotate-key$/)
+                if (req.method === 'POST' && rotateKeyMatch) {
+                    const pid = decodeURIComponent(rotateKeyMatch[1])
+                    try {
+                        const { project, api_key } = projectStore.rotateProjectKey(pid)
+                        persistProjectStateAsync()
+                        sendJson(res, 200, { ok: true, project, api_key })
                     } catch (err) {
                         sendJson(res, mapStoreErrorStatus(err), {
                             ok: false,
@@ -1109,6 +940,21 @@ export function createDemoServer(options = {}) {
                 const projMatch = pathname.match(/^\/api\/projects\/([^/]+)$/)
                 if (projMatch) {
                     const pid = decodeURIComponent(projMatch[1])
+                    if (req.method === 'GET') {
+                        const project = projectStore.getProject(pid)
+                        if (!project) {
+                            sendJson(res, 404, { ok: false, error: `Project not found: ${pid}` })
+                            return
+                        }
+                        sendJson(res, 200, {
+                            ok: true,
+                            project: {
+                                ...project,
+                                ...getProjectStats(pid, { create: false }),
+                            },
+                        })
+                        return
+                    }
                     if (req.method === 'PATCH') {
                         const body = await readJsonBody(req)
                         try {

@@ -6,10 +6,52 @@
  * full backwards compatibility with single-project clients.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 
 function nowIso(now = new Date()) {
     return (now instanceof Date ? now : new Date(now)).toISOString()
+}
+
+function sha256Hex(value) {
+    return createHash('sha256').update(String(value), 'utf8').digest('hex')
+}
+
+function safeHexEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string' || !a || !b || a.length !== b.length) {
+        return false
+    }
+    try {
+        return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
+    } catch {
+        return false
+    }
+}
+
+function generateProjectToken() {
+    return `phc_${randomBytes(12).toString('hex')}`
+}
+
+function generateProjectApiKey() {
+    const apiKey = `phk_${randomBytes(24).toString('hex')}`
+    const apiKeyId = `key_${randomBytes(6).toString('hex')}`
+    const apiKeyHash = sha256Hex(apiKey)
+    const apiKeyPreview = `${apiKey.slice(0, 10)}...${apiKey.slice(-4)}`
+    return {
+        apiKey,
+        apiKeyId,
+        apiKeyHash,
+        apiKeyPreview,
+        apiKeyCreatedAt: nowIso(),
+    }
+}
+
+function sanitizeProject(record) {
+    if (!record) return null
+    const { api_key_hash, ...rest } = record
+    return {
+        ...rest,
+        has_api_key: Boolean(api_key_hash),
+    }
 }
 
 function slugify(name) {
@@ -30,6 +72,10 @@ export function createDefaultProjects(now = new Date()) {
             project_token: 'phc_proj_1',
             app_id: 'analyze-posthog',
             description: '默认生产项目（与历史采集客户端完全兼容）',
+            api_key_id: null,
+            api_key_hash: null,
+            api_key_preview: null,
+            api_key_created_at: null,
             created_at: ts,
             updated_at: ts,
         },
@@ -76,16 +122,19 @@ export function createProjectStore(initialState = null) {
     }
 
     function listProjects() {
-        return Array.from(projects.values()).sort((a, b) => {
-            if (a.id === '1') return -1
-            if (b.id === '1') return 1
-            return String(a.created_at || '').localeCompare(String(b.created_at || ''))
-        })
+        return Array.from(projects.values())
+            .sort((a, b) => {
+                if (a.id === '1') return -1
+                if (b.id === '1') return 1
+                return String(a.created_at || '').localeCompare(String(b.created_at || ''))
+            })
+            .map(sanitizeProject)
     }
 
     function getProject(id) {
         const key = String(id || '1').trim() || '1'
-        return projects.get(key) || null
+        const record = projects.get(key)
+        return record ? sanitizeProject(record) : null
     }
 
     function ensureProjectExists(id) {
@@ -97,18 +146,22 @@ export function createProjectStore(initialState = null) {
                 id: key,
                 name: `Project ${key}`,
                 slug: slugify(`project-${key}`),
-                project_token: `phc_proj_${key}`,
+                project_token: generateProjectToken(),
                 app_id: key,
                 description: 'Auto-created project bucket',
+                api_key_id: null,
+                api_key_hash: null,
+                api_key_preview: null,
+                api_key_created_at: null,
                 created_at: ts,
                 updated_at: ts,
             }
             projects.set(key, proj)
         }
-        return proj
+        return sanitizeProject(proj)
     }
 
-    function createProject(input = {}) {
+    function createProjectWithKey(input = {}) {
         const name = typeof input.name === 'string' ? input.name.trim() : ''
         if (!name) {
             const err = new Error('Project name is required')
@@ -123,18 +176,71 @@ export function createProjectStore(initialState = null) {
             throw err
         }
         const ts = nowIso()
-        const project = {
+        const keyData = generateProjectApiKey()
+        const projectToken =
+            typeof input.project_token === 'string' && input.project_token.trim()
+                ? input.project_token.trim()
+                : generateProjectToken()
+        const record = {
             id,
             name,
             slug: typeof input.slug === 'string' && input.slug.trim() ? slugify(input.slug) : slugify(name),
-            project_token: `phc_${id.replace(/^proj_/, '')}`,
+            project_token: projectToken,
             app_id: typeof input.app_id === 'string' && input.app_id.trim() ? input.app_id.trim() : id,
             description: typeof input.description === 'string' ? input.description.trim() : '',
+            api_key_id: keyData.apiKeyId,
+            api_key_hash: keyData.apiKeyHash,
+            api_key_preview: keyData.apiKeyPreview,
+            api_key_created_at: keyData.apiKeyCreatedAt,
             created_at: ts,
             updated_at: ts,
         }
-        projects.set(id, project)
-        return project
+        projects.set(id, record)
+        return {
+            project: sanitizeProject(record),
+            api_key: keyData.apiKey,
+        }
+    }
+
+    function createProject(input = {}) {
+        return createProjectWithKey(input).project
+    }
+
+    function rotateProjectKey(id) {
+        const key = String(id || '').trim()
+        const existing = projects.get(key)
+        if (!existing) {
+            const err = new Error(`Project not found: ${id}`)
+            err.code = 'NOT_FOUND'
+            throw err
+        }
+        const keyData = generateProjectApiKey()
+        const next = {
+            ...existing,
+            api_key_id: keyData.apiKeyId,
+            api_key_hash: keyData.apiKeyHash,
+            api_key_preview: keyData.apiKeyPreview,
+            api_key_created_at: keyData.apiKeyCreatedAt,
+            updated_at: nowIso(),
+        }
+        projects.set(key, next)
+        return {
+            project: sanitizeProject(next),
+            api_key: keyData.apiKey,
+        }
+    }
+
+    function verifyProjectApiKey(rawKey) {
+        if (!rawKey || typeof rawKey !== 'string') return null
+        const trimmed = rawKey.trim()
+        if (!trimmed) return null
+        const candidateHash = sha256Hex(trimmed)
+        for (const p of projects.values()) {
+            if (p.api_key_hash && safeHexEqual(candidateHash, p.api_key_hash)) {
+                return sanitizeProject(p)
+            }
+        }
+        return null
     }
 
     function updateProject(id, patch = {}) {
@@ -152,7 +258,7 @@ export function createProjectStore(initialState = null) {
         if (typeof patch.description === 'string') next.description = patch.description.trim()
         next.updated_at = nowIso()
         projects.set(key, next)
-        return next
+        return sanitizeProject(next)
     }
 
     function deleteProject(id) {
@@ -178,6 +284,9 @@ export function createProjectStore(initialState = null) {
         getProject,
         ensureProjectExists,
         createProject,
+        createProjectWithKey,
+        rotateProjectKey,
+        verifyProjectApiKey,
         updateProject,
         deleteProject,
     }

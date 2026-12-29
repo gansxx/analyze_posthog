@@ -144,14 +144,20 @@ export function SurveysPage({ onNavigate }: SurveysPageProps) {
   }
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://posthog-web-analytics-154630058653.us-central1.run.app'
-  const mcpUrl = `${origin}/mcp`
+  const mcpUrl = `${origin}/mcp/surveys`
+  const hubMcpUrl = `${origin}/mcp`
+  const projectsMcpUrl = `${origin}/mcp/projects`
 
   const httpConfigSnippet = JSON.stringify(
     {
       mcpServers: {
         'posthog-survey-demands': {
           url: mcpUrl,
-          headers: { 'X-API-Key': '<YOUR_INGEST_API_KEY>' },
+          headers: { 'X-API-Key': '<YOUR_MCP_OR_INGEST_API_KEY>' },
+        },
+        'posthog-platform': {
+          url: hubMcpUrl,
+          headers: { 'X-API-Key': '<YOUR_MCP_OR_INGEST_API_KEY>' },
         },
       },
     },
@@ -164,10 +170,10 @@ export function SurveysPage({ onNavigate }: SurveysPageProps) {
       mcpServers: {
         'posthog-survey-demands-stdio': {
           command: 'node',
-          args: ['mcp/survey-mcp-server.js'],
+          args: ['mcp/posthog-mcp-server.js', '--route=surveys'],
           env: {
             POSTHOG_BASE_URL: origin,
-            POSTHOG_API_KEY: '<YOUR_INGEST_API_KEY>',
+            POSTHOG_API_KEY: '<YOUR_MCP_OR_INGEST_API_KEY>',
           },
         },
       },
@@ -563,8 +569,21 @@ export function SurveysPage({ onNavigate }: SurveysPageProps) {
                 </div>
               </div>
 
+              <div className="rounded-md border border-border bg-white p-3 text-[11px] space-y-1.5">
+                <div className="font-semibold text-foreground">多路由 MCP v2 入口（参考 PostHog MCP 设计）</div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 text-muted-foreground font-mono">
+                  <div><span className="text-primary font-semibold">POST {hubMcpUrl}</span> — 聚合入口</div>
+                  <div><span className="text-primary font-semibold">POST {projectsMcpUrl}</span> — 项目/发 Key</div>
+                  <div><span className="text-primary font-semibold">POST {mcpUrl}</span> — Survey 需求队列</div>
+                  <div><span className="text-primary font-semibold">POST {origin}/mcp/analytics</span> — 分析指标</div>
+                </div>
+                <div className="text-muted-foreground">
+                  支持 PostHog 风格过滤：<code>?features=projects,surveys</code>、<code>?tools=...</code>、<code>?readonly=true</code> 或请求头 <code>X-PostHog-Read-Only: true</code> / <code>X-Project-Id</code>。
+                </div>
+              </div>
+
               <div className="rounded-md border border-border bg-muted/25 p-3 space-y-2">
-                <div className="text-xs font-semibold">暴露的 MCP 工具列表（7 个被动消费工具）</div>
+                <div className="text-xs font-semibold"><code>/mcp/surveys</code> 暴露的 MCP 工具列表（7 个被动消费工具）</div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
                   {[
                     ['list_survey_apps', '列出所有 app_id → github_repo 映射与需求计数'],
