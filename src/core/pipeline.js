@@ -116,6 +116,7 @@ export function processWebAnalyticsEvent(rawEvent, options = {}) {
     // Step 5: Extract heatmap & scroll-depth events before mutating/stripping anything
     const heatmapResult = extractHeatmapEvents({
         teamId,
+        projectId,
         timestamp: tsResult.timestamp,
         distinctId,
         properties,
@@ -135,7 +136,9 @@ export function processWebAnalyticsEvent(rawEvent, options = {}) {
     )
 
     // Step 7: Build final ProcessedEvent (ClickHouse `events` row shape)
-    const personId = uuidFromDistinctId(teamId, distinctId)
+    const personScope =
+        projectId !== undefined && projectId !== null && String(projectId) !== '1' ? String(projectId) : teamId
+    const personId = uuidFromDistinctId(personScope, distinctId)
     const eventPersonProperties =
         personDecision.processPerson && properties.$set && typeof properties.$set === 'object'
             ? { ...properties.$set }

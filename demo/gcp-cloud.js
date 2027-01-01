@@ -252,7 +252,10 @@ export function createGcpCloudManager(initialOverrides = {}) {
             channel_type: processedEvent.properties?.$channel_type || null,
             pathname: processedEvent.properties?.$pathname || null,
             host: processedEvent.properties?.$host || null,
-            properties_json: JSON.stringify(processedEvent.properties || {}),
+            properties_json: JSON.stringify({
+                ...(processedEvent.properties || {}),
+                $project_id: String(processedEvent.project_id ?? '1'),
+            }),
         }
     }
 

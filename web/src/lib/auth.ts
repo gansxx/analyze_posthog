@@ -349,7 +349,7 @@ export async function apiFetch(input: string, init: RequestInit = {}): Promise<R
   if (resp.status === 401 && currentStatus.authMode === 'cf-d1-auth' && !input.includes('/api/auth/status')) {
     const refreshed = await refreshCfSession()
     if (refreshed?.access_token) {
-      const retryHeaders = new Headers(init.headers || {})
+      const retryHeaders = new Headers(headers)
       retryHeaders.set('Authorization', `Bearer ${refreshed.access_token}`)
       resp = await fetch(input, { ...init, headers: retryHeaders })
     }

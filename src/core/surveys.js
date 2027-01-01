@@ -100,6 +100,7 @@ export function createDefaultSurveys(now = new Date()) {
     return [
         {
             id: 'surv_analyze_posthog_default',
+            project_id: '1',
             app_id: 'analyze-posthog',
             github_repo: 'gansxx/analyze_posthog',
             default_branch: 'main',
@@ -184,11 +185,22 @@ export function createSurveyStore(initialState = null) {
         return true
     }
 
-    function listSurveys({ app_id = '', status = '' } = {}) {
+    function matchesProject(item, projectId) {
+        const target = normalizeString(projectId)
+        if (!target) return true
+        return String(item?.project_id || '1') === target
+    }
+
+    function listSurveys({ app_id = '', status = '', project_id = '' } = {}) {
         const targetApp = normalizeString(app_id)
         const targetStatus = normalizeString(status)
         return Array.from(surveys.values())
-            .filter((s) => (!targetApp || s.app_id === targetApp) && (!targetStatus || s.status === targetStatus))
+            .filter(
+                (s) =>
+                    matchesProject(s, project_id) &&
+                    (!targetApp || s.app_id === targetApp) &&
+                    (!targetStatus || s.status === targetStatus)
+            )
             .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')))
     }
 
@@ -196,8 +208,8 @@ export function createSurveyStore(initialState = null) {
         return surveys.get(String(id || '')) || null
     }
 
-    function getActiveSurveys(appId = '') {
-        return listSurveys({ app_id: appId, status: 'active' })
+    function getActiveSurveys(appId = '', projectId = '') {
+        return listSurveys({ app_id: appId, status: 'active', project_id: projectId })
     }
 
     function createSurvey(input = {}) {
@@ -239,6 +251,7 @@ export function createSurveyStore(initialState = null) {
         const ts = nowIso()
         const survey = {
             id: normalizeString(input.id) || makeId('surv'),
+            project_id: normalizeString(input.project_id, '1') || '1',
             app_id: appId,
             github_repo: githubRepo,
             default_branch: normalizeString(input.default_branch, 'main'),
@@ -316,13 +329,14 @@ export function createSurveyStore(initialState = null) {
         return { deleted: true, id: key }
     }
 
-    function listApps() {
+    function listApps({ project_id = '' } = {}) {
         /** @type {Map<string, Record<string, any>>} */
         const apps = new Map()
-        const ensure = (appId, githubRepo = '', defaultBranch = 'main') => {
+        const ensure = (appId, githubRepo = '', defaultBranch = 'main', projId = '1') => {
             if (!apps.has(appId)) {
                 apps.set(appId, {
                     app_id: appId,
+                    project_id: projId || '1',
                     github_repo: githubRepo,
                     default_branch: defaultBranch || 'main',
                     survey_count: 0,
@@ -341,12 +355,14 @@ export function createSurveyStore(initialState = null) {
         }
 
         for (const s of surveys.values()) {
-            const entry = ensure(s.app_id, s.github_repo, s.default_branch)
+            if (!matchesProject(s, project_id)) continue
+            const entry = ensure(s.app_id, s.github_repo, s.default_branch, s.project_id)
             entry.survey_count += 1
             if (s.status === 'active') entry.active_survey_count += 1
         }
         for (const d of demands.values()) {
-            const entry = ensure(d.app_id, d.github_repo, d.default_branch)
+            if (!matchesProject(d, project_id)) continue
+            const entry = ensure(d.app_id, d.github_repo, d.default_branch, d.project_id)
             entry.total_demands += 1
             if (d.status === 'pending') entry.pending_demands += 1
             else if (d.status === 'claimed') entry.claimed_demands += 1
@@ -403,6 +419,7 @@ export function createSurveyStore(initialState = null) {
         const ts = nowIso()
         const demand = {
             id: makeId('dem'),
+            project_id: normalizeString(input.project_id, survey?.project_id || '1') || '1',
             survey_id: survey?.id || null,
             app_id: appId,
             github_repo: githubRepo,
@@ -441,7 +458,7 @@ export function createSurveyStore(initialState = null) {
         return { demand, survey }
     }
 
-    function listDemands({ app_id = '', status = '', consumer_agent_id = '', survey_id = '', limit = 100 } = {}) {
+    function listDemands({ app_id = '', status = '', consumer_agent_id = '', survey_id = '', project_id = '', limit = 100 } = {}) {
         const targetApp = normalizeString(app_id)
         const targetStatus = normalizeString(status)
         const targetAgent = normalizeString(consumer_agent_id)
@@ -450,6 +467,7 @@ export function createSurveyStore(initialState = null) {
 
         return Array.from(demands.values())
             .filter((d) => {
+                if (!matchesProject(d, project_id)) return false
                 if (targetApp && d.app_id !== targetApp) return false
                 if (targetStatus && targetStatus !== 'all' && d.status !== targetStatus) return false
                 if (targetAgent && d.consumer_agent_id !== targetAgent) return false
@@ -459,6 +477,26 @@ export function createSurveyStore(initialState = null) {
             .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
             .slice(0, maxItems)
             .map((d) => sanitizeDemandForRead(d))
+    }
+
+    function deleteByProject(projectId) {
+        const target = normalizeString(projectId)
+        if (!target || target === '1') return { deletedSurveys: 0, deletedDemands: 0 }
+        let deletedSurveys = 0
+        let deletedDemands = 0
+        for (const [id, s] of surveys.entries()) {
+            if (String(s.project_id || '1') === target) {
+                surveys.delete(id)
+                deletedSurveys += 1
+            }
+        }
+        for (const [id, d] of demands.entries()) {
+            if (String(d.project_id || '1') === target) {
+                demands.delete(id)
+                deletedDemands += 1
+            }
+        }
+        return { deletedSurveys, deletedDemands }
     }
 
     function sanitizeDemandForRead(demand, includeClaimToken = false) {
@@ -655,5 +693,6 @@ export function createSurveyStore(initialState = null) {
         claimDemand,
         updateDemandStatus,
         releaseDemand,
+        deleteByProject,
     }
 }

@@ -117,6 +117,7 @@ export function createProjectsMcpModule(deps) {
                 if (args.github_repo && args.create_default_survey !== false && surveyStore) {
                     await ensureSurveyStateLoaded()
                     survey = surveyStore.createSurvey({
+                        project_id: project.id,
                         app_id: project.app_id,
                         github_repo: args.github_repo,
                         default_branch: args.default_branch || 'main',

@@ -1,0 +1,10 @@
+{
+  "name": "posthog-hk-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hong Kong Alibaba Cloud FC 3.0 HTTP data-forwarding relay for posthog-web-analytics (GCP Cloud Run).",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

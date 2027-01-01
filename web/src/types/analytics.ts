@@ -357,4 +357,303 @@ export interface ProjectRecord {
   session_count?: number
   replay_count?: number
   heatmap_count?: number
+  people_count?: number
+  workflow_count?: number
+}
+
+export interface HeatmapBucket {
+  x: number
+  y: number
+  count: number
+  clicks: number
+  rageclicks: number
+  intensity: number
+}
+
+export interface HeatmapScrollBand {
+  depthPct: number
+  count: number
+  reachPct: number
+  synthetic: boolean
+}
+
+export interface HeatmapTopElement {
+  selector: string
+  tag_name: string
+  text: string
+  clicks: number
+  rageclicks: number
+  total: number
+  sharePct: number
+}
+
+export interface HeatmapAnalyticsData {
+  pathnameFilter: string
+  typeFilter: string
+  deviceFilter: string
+  availablePaths: string[]
+  summary: {
+    totalPoints: number
+    clickCount: number
+    rageclickCount: number
+    scrollSampleCount: number
+    hotspotCount: number
+    pageviewCount: number
+  }
+  points: HeatmapPoint[]
+  buckets: HeatmapBucket[]
+  scrollDepthBands: HeatmapScrollBand[]
+  topElements: HeatmapTopElement[]
+}
+
+export interface ProductAnalyticsTrendSeries {
+  id: string
+  event: string
+  math: 'total' | 'dau' | 'avg_per_user'
+  label: string
+  value?: number
+  totalEvents?: number
+  uniqueUsers?: number
+}
+
+export interface ProductAnalyticsData {
+  summary: {
+    totalEvents: number
+    totalSessions: number
+    totalPeople: number
+    uniqueActors: number
+  }
+  availableEvents: Array<{ event: string; count: number }>
+  availableProperties: string[]
+  trends: {
+    series: ProductAnalyticsTrendSeries[]
+    breakdownBy: string
+    stepMs: number
+    buckets: Array<Record<string, any>>
+    seriesSummary: ProductAnalyticsTrendSeries[]
+    breakdownRows: Array<{ value: string; count: number; uniqueUsers: number; sharePct: number }>
+  }
+  funnels: {
+    overallConversionPct: number
+    steps: Array<{
+      step: number
+      event: string
+      pathname: string
+      label: string
+      users: number
+      dropoffUsers: number
+      conversionFromStartPct: number
+      conversionFromPrevPct: number
+      dropoffPct: number
+      avgTimeToConvertSec: number | null
+    }>
+  }
+  retention: {
+    periodUnit: string
+    periodCount: number
+    cohorts: Array<{
+      cohortStartIso: string
+      label: string
+      size: number
+      periods: Array<{ period: number; label: string; count: number; pct: number }>
+    }>
+    averageRetention: Array<{ period: number; label: string; pct: number }>
+  }
+  lifecycle: Array<{
+    label: string
+    bucketIso: string
+    new: number
+    returning: number
+    resurrecting: number
+    dormantCount: number
+    dormant: number
+  }>
+  stickiness: Array<{
+    bucket: string
+    intervals: number
+    users: number
+    sharePct: number
+  }>
+  paths: {
+    transitions: Array<{ stepIndex: number; source: string; target: string; count: number; sharePct: number }>
+    topSequences: Array<{ sequence: string[]; count: number; converted: number }>
+  }
+}
+
+export interface MarketingCampaignCost {
+  id: string
+  project_id?: string
+  campaign: string
+  source: string
+  medium: string
+  platform: string
+  channelType: string
+  cost: number
+  impressions: number
+  clicks: number
+  updated_at?: string
+}
+
+export interface MarketingCampaignRow {
+  id: string | null
+  campaign: string
+  source: string
+  medium: string
+  platform: string
+  channelType: string
+  impressions: number
+  clicks: number
+  sessions: number
+  visitors: number
+  ctrPct: number | null
+  cost: number
+  cpc: number | null
+  conversions: number
+  conversionRatePct: number
+  cpa: number | null
+  revenue: number
+  roas: number | null
+  isCostConfigured: boolean
+}
+
+export interface MarketingAnalyticsData {
+  goalEvent: string
+  attributionModel: 'first_touch' | 'last_touch' | 'linear'
+  defaultConversionValue: number
+  availableGoalEvents: string[]
+  overview: {
+    totalSpend: number
+    totalImpressions: number
+    totalClicks: number
+    attributedSessions: number
+    ctrPct: number | null
+    avgCpc: number | null
+    attributedConversions: number
+    conversionRatePct: number
+    totalRevenue: number
+    cpa: number | null
+    roas: number | null
+  }
+  campaigns: MarketingCampaignRow[]
+  channelComparison: Array<{
+    channelType: string
+    sessions: number
+    firstTouchConversions: number
+    lastTouchConversions: number
+    linearConversions: number
+    revenue: number
+  }>
+  landingPages: Array<{
+    pathname: string
+    sessions: number
+    visitors: number
+    conversions: number
+    conversionRatePct: number
+  }>
+}
+
+export interface PersonRecord {
+  id: string
+  project_id: string
+  primary_distinct_id: string
+  distinct_ids: string[]
+  name: string
+  email: string | null
+  is_identified: boolean
+  properties: Record<string, any>
+  event_count: number
+  session_ids: string[]
+  session_count: number
+  first_seen_at: string
+  last_seen_at: string
+  last_event_name: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface PersonDetailResponse {
+  ok: boolean
+  project_id: string
+  person: PersonRecord
+  events: CapturedRecord[]
+  sessions: SessionSummary[]
+  recordings: ReplayMetadata[]
+}
+
+export type WorkflowStatus = 'active' | 'draft' | 'archived'
+export type WorkflowTriggerType = 'event' | 'survey_response' | 'manual'
+export type WorkflowActionType =
+  | 'conditional_branch'
+  | 'delay'
+  | 'set_person_property'
+  | 'http_webhook'
+  | 'create_survey_demand'
+  | 'capture_event'
+
+export interface WorkflowFilter {
+  field: string
+  operator: string
+  value: string
+}
+
+export interface WorkflowAction {
+  id: string
+  type: WorkflowActionType
+  name: string
+  config: Record<string, any>
+}
+
+export interface WorkflowRecord {
+  id: string
+  project_id: string
+  name: string
+  description: string
+  status: WorkflowStatus
+  trigger: {
+    type: WorkflowTriggerType
+    event_name: string
+    filters: WorkflowFilter[]
+  }
+  actions: WorkflowAction[]
+  stats: {
+    total_runs: number
+    succeeded_runs: number
+    filtered_runs: number
+    failed_runs: number
+    last_run_at: string | null
+  }
+  created_at: string
+  updated_at: string
+}
+
+export interface WorkflowTemplate {
+  template_id: string
+  name: string
+  description: string
+  category: string
+  trigger: WorkflowRecord['trigger']
+  actions: WorkflowAction[]
+}
+
+export interface WorkflowRunStep {
+  step_id: string
+  name: string
+  type: string
+  status: 'ok' | 'skipped' | 'filtered' | 'error'
+  detail: string
+  output?: any
+}
+
+export interface WorkflowRunRecord {
+  id: string
+  project_id: string
+  workflow_id: string
+  workflow_name: string
+  is_test: boolean
+  status: 'succeeded' | 'filtered' | 'failed'
+  trigger_event: string
+  distinct_id: string
+  started_at: string
+  finished_at: string
+  steps: WorkflowRunStep[]
 }

@@ -7,8 +7,10 @@ import {
   Flag,
   Flame,
   FlaskConical,
+  GitBranch,
   Globe,
   LayoutDashboard,
+  Megaphone,
   PlaySquare,
   Sparkles,
   Users,
@@ -23,21 +25,60 @@ export interface NavItem {
   label: string
   subtitle: string
   icon: LucideIcon
-  group: 'core' | 'suite' | 'testing'
+  group: 'analytics' | 'people' | 'automate' | 'suite' | 'testing'
   implemented: boolean
+  aliases?: string[]
   description?: string
   plannedFeatures?: string[]
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  // Core Analytics (Implemented)
+  // Analytics (Implemented)
+  {
+    id: 'product-analytics',
+    path: '/product-analytics',
+    label: 'Product analytics',
+    subtitle: '产品分析',
+    icon: BarChart3,
+    group: 'analytics',
+    implemented: true,
+  },
   {
     id: 'web-analytics',
     path: '/',
     label: 'Web analytics',
     subtitle: 'Web 分析',
     icon: Globe,
-    group: 'core',
+    group: 'analytics',
+    implemented: true,
+    aliases: ['/dashboard', '/dashboard/'],
+  },
+  {
+    id: 'marketing-analytics',
+    path: '/marketing',
+    label: 'Marketing analytics',
+    subtitle: '营销分析',
+    icon: Megaphone,
+    group: 'analytics',
+    implemented: true,
+  },
+  {
+    id: 'events',
+    path: '/events',
+    label: 'Events',
+    subtitle: '事件探索',
+    icon: Activity,
+    group: 'analytics',
+    implemented: true,
+    aliases: ['/activity'],
+  },
+  {
+    id: 'heatmaps',
+    path: '/heatmaps',
+    label: 'Heatmaps',
+    subtitle: '热力图',
+    icon: Flame,
+    group: 'analytics',
     implemented: true,
   },
   {
@@ -46,26 +87,31 @@ export const NAV_ITEMS: NavItem[] = [
     label: 'Session replay',
     subtitle: '会话回放',
     icon: PlaySquare,
-    group: 'core',
+    group: 'analytics',
     implemented: true,
   },
+
+  // People (Implemented)
   {
-    id: 'activity',
-    path: '/activity',
-    label: 'Activity',
-    subtitle: '事件与会话',
-    icon: Activity,
-    group: 'core',
+    id: 'people',
+    path: '/people',
+    label: 'People',
+    subtitle: '用户档案',
+    icon: Users,
+    group: 'people',
     implemented: true,
   },
+
+  // Automate (Implemented)
   {
-    id: 'heatmaps',
-    path: '/heatmaps',
-    label: 'Heatmaps',
-    subtitle: '热力图',
-    icon: Flame,
-    group: 'core',
+    id: 'workflows',
+    path: '/automate/workflows',
+    label: 'Workflows',
+    subtitle: '自动化流程',
+    icon: GitBranch,
+    group: 'automate',
     implemented: true,
+    aliases: ['/workflows'],
   },
   {
     id: 'surveys',
@@ -73,22 +119,11 @@ export const NAV_ITEMS: NavItem[] = [
     label: 'Surveys',
     subtitle: '问卷与需求库',
     icon: ClipboardList,
-    group: 'core',
+    group: 'automate',
     implemented: true,
   },
 
   // PostHog Suite (Unimplemented — clearly marked 未加入)
-  {
-    id: 'product-analytics',
-    path: '/suite/product-analytics',
-    label: 'Product analytics',
-    subtitle: '产品分析',
-    icon: BarChart3,
-    group: 'suite',
-    implemented: false,
-    description: 'PostHog 产品分析套件支持灵活的 Trends、Funnels、Retention、Paths、Stickiness 与 Lifecycle 多维查询。',
-    plannedFeatures: ['多事件 Trends 趋势与公式对比', '多步骤自定义 Funnel 与转化耗时分布', 'Cohort 留存矩阵 (Retention)', '用户行为路径图 (Paths)'],
-  },
   {
     id: 'dashboards',
     path: '/suite/dashboards',
@@ -121,17 +156,6 @@ export const NAV_ITEMS: NavItem[] = [
     implemented: false,
     description: '基于贝叶斯与频率派统计的 A/B 实验平台，自动计算显著性、样本量与次要护栏指标。',
     plannedFeatures: ['主指标与护栏指标自动统计检验', '样本量预估与置信区间可视化', '基于 Feature Flags 一键分流'],
-  },
-  {
-    id: 'persons-groups',
-    path: '/suite/persons-groups',
-    label: 'Persons & Groups',
-    subtitle: '用户与分群',
-    icon: Users,
-    group: 'suite',
-    implemented: false,
-    description: '持久化维护用户档案 ($set/$set_once)、公司/团队 Group 模型以及动态行为 Cohorts。',
-    plannedFeatures: ['持久化用户档案与属性合并', 'B2B Group 维度聚合分析', '动态 Cohort 分群规则引擎'],
   },
   {
     id: 'data-pipelines',
@@ -191,10 +215,11 @@ export const NAV_ITEMS: NavItem[] = [
 ]
 
 export function findNavItemByPath(pathname: string): NavItem {
-  if (pathname === '/' || pathname === '/dashboard' || pathname === '/dashboard/') {
-    return NAV_ITEMS[0]
+  const clean = (pathname || '/').split('?')[0]
+  if (clean === '/' || clean === '/dashboard' || clean === '/dashboard/') {
+    return NAV_ITEMS.find((i) => i.id === 'web-analytics') || NAV_ITEMS[0]
   }
-  const exact = NAV_ITEMS.find((item) => item.path === pathname)
+  const exact = NAV_ITEMS.find((item) => item.path === clean || item.aliases?.includes(clean))
   if (exact) return exact
-  return NAV_ITEMS[0]
+  return NAV_ITEMS.find((i) => i.id === 'web-analytics') || NAV_ITEMS[0]
 }

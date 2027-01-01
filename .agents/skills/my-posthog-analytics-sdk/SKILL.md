@@ -18,6 +18,7 @@ Use this skill whenever integrating **Analyze PostHog** analytics tracking, **Su
 ## 1. Live Endpoints
 
 - **Service Base URL**: `https://posthog-web-analytics-154630058653.us-central1.run.app`
+- **HK Data Relay (Alibaba Cloud FC 3.0, `cn-hongkong`)**: `https://posthoghk-relay-ukvqldekpf.cn-hongkong.fcapp.run` — forwards `/api/capture`, `/api/replay/capture`, `/api/surveys/active`, `/api/surveys/responses`, `/sdk/*`, `/mcp`, `/mcp/*` (plus local `/health`, `/api/health`) to GCP Cloud Run with transparent auth passthrough (`X-API-Key`, `Authorization`, `X-Project-Id`, etc.) and CORS; blocks admin/dashboard routes with `403`. Use this endpoint when mainland networks block Cloudflare or `*.run.app`.
 - **Dashboard**: `/dashboard` (Google OAuth + Email/Password via `cf-d1-auth`)
 - **Surveys & Demand Repo UI**: `/surveys`
 - **Public Docs Site**: `/docs`

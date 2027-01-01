@@ -7,9 +7,14 @@ import {
     aggregateSessions,
     buildSessionReplayBlock,
     computeDashboardMetrics,
+    computeHeatmapAnalytics,
+    computeMarketingAnalytics,
+    computeProductAnalytics,
     createMcpRouter,
+    createPeopleStore,
     createProjectStore,
     createSurveyStore,
+    createWorkflowStore,
     decompressReplayBlock,
     normalizeSnapshotPayload,
     processWebAnalyticsEvent,
@@ -322,8 +327,74 @@ export function createDemoServer(options = {}) {
             })
     }
 
+    const peopleStore = createPeopleStore(options.initialPeopleState || null)
+    let peopleStateLoadedFromGcs = Boolean(options.initialPeopleState)
+    let peoplePersistPromise = null
+    const PEOPLE_STATE_OBJECT = 'people/state.json'
+
+    async function ensurePeopleStateLoaded() {
+        if (peopleStateLoadedFromGcs) return
+        peopleStateLoadedFromGcs = true
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        try {
+            const remote = await cloudManager.loadJsonState(PEOPLE_STATE_OBJECT)
+            if (remote) {
+                peopleStore.importState(remote)
+            }
+        } catch (err) {
+            console.error('[people] failed to load state from GCS:', err instanceof Error ? err.message : err)
+        }
+    }
+
+    function persistPeopleStateAsync() {
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        const snapshot = peopleStore.exportState()
+        peoplePersistPromise = (peoplePersistPromise || Promise.resolve())
+            .catch(() => {})
+            .then(() => cloudManager.saveJsonState(PEOPLE_STATE_OBJECT, snapshot))
+            .catch((err) => {
+                console.error('[people] failed to persist state to GCS:', err instanceof Error ? err.message : err)
+            })
+    }
+
+    const workflowStore = createWorkflowStore(options.initialWorkflowState || null, {
+        allowLocalWebhooks: Boolean(options.allowLocalWebhooks),
+    })
+    let workflowStateLoadedFromGcs = Boolean(options.initialWorkflowState)
+    let workflowPersistPromise = null
+    const WORKFLOW_STATE_OBJECT = 'workflows/state.json'
+
+    async function ensureWorkflowStateLoaded() {
+        if (workflowStateLoadedFromGcs) return
+        workflowStateLoadedFromGcs = true
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        try {
+            const remote = await cloudManager.loadJsonState(WORKFLOW_STATE_OBJECT)
+            if (remote) {
+                workflowStore.importState(remote)
+            }
+        } catch (err) {
+            console.error('[workflows] failed to load state from GCS:', err instanceof Error ? err.message : err)
+        }
+    }
+
+    function persistWorkflowStateAsync() {
+        const cfg = cloudManager.getConfig()
+        if (!cfg.enabled || !cfg.gcsBucket) return
+        const snapshot = workflowStore.exportState()
+        workflowPersistPromise = (workflowPersistPromise || Promise.resolve())
+            .catch(() => {})
+            .then(() => cloudManager.saveJsonState(WORKFLOW_STATE_OBJECT, snapshot))
+            .catch((err) => {
+                console.error('[workflows] failed to persist state to GCS:', err instanceof Error ? err.message : err)
+            })
+    }
+
     // Purely in-memory per-project state buckets (zero database)
-    /** @type {Map<string, { projectId: string, records: any[], heatmapEvents: any[], replayRawBySession: Map<string, any[]>, replayBlocksBySession: Map<string, any> }>} */
+    /** @type {Map<string, { projectId: string, records: any[], heatmapEvents: any[], campaignCosts: any[], replayRawBySession: Map<string, any[]>, replayBlocksBySession: Map<string, any> }>} */
     const projectBuckets = new Map()
     const cloudManager = createGcpCloudManager()
 
@@ -351,6 +422,7 @@ export function createDemoServer(options = {}) {
                 projectId: key,
                 records: [],
                 heatmapEvents: [],
+                campaignCosts: [],
                 replayRawBySession: new Map(),
                 replayBlocksBySession: new Map(),
             }
@@ -455,6 +527,10 @@ export function createDemoServer(options = {}) {
                 }
             }
 
+            if (result.status === 'ok' && result.event) {
+                peopleStore.ingestEvent(bucket.projectId, result.event, rawEvent)
+            }
+
             batchResults.push(record)
         }
 
@@ -507,6 +583,60 @@ export function createDemoServer(options = {}) {
         }
     }
 
+    function createWorkflowRuntimeHooks(clientIp = '127.0.0.1') {
+        return {
+            getPerson: (pid, distinctId) => peopleStore.getPerson(pid, distinctId),
+            setPersonProperties: (pid, distinctId, props) => {
+                const updated = peopleStore.upsertPerson(pid, {
+                    distinct_id: distinctId,
+                    properties: props,
+                    is_identified: true,
+                })
+                persistPeopleStateAsync()
+                return updated
+            },
+            createDemand: (pid, input) => {
+                const proj = projectStore.getProject(pid)
+                const existingSurveys = surveyStore.listSurveys({ project_id: pid })
+                const appId = existingSurveys[0]?.app_id || proj?.app_id || `project-${pid}`
+                const githubRepo = existingSurveys[0]?.github_repo || 'gansxx/analyze_posthog'
+                const { demand } = surveyStore.submitResponse({
+                    project_id: pid,
+                    app_id: appId,
+                    github_repo: githubRepo,
+                    title: input.title,
+                    summary: input.summary,
+                    priority: input.priority || 'medium',
+                    tags: input.tags || ['auto-workflow'],
+                    distinct_id: input.distinct_id || 'workflow',
+                    metadata: input.metadata || {},
+                })
+                persistSurveyStateAsync()
+                return demand
+            },
+            emitDerivedEvent: (pid, derivedEvent) => {
+                ingestRawEvents([derivedEvent], { now: new Date(), clientIp, projectId: pid })
+            },
+        }
+    }
+
+    async function runWorkflowsForRecords(projectId, batchResults, clientIp = '127.0.0.1') {
+        await Promise.all([ensurePeopleStateLoaded(), ensureWorkflowStateLoaded(), ensureSurveyStateLoaded()])
+        const hooks = createWorkflowRuntimeHooks(clientIp)
+        let totalRuns = 0
+        for (const rec of batchResults || []) {
+            if (rec?.result?.status === 'ok' && rec.result.event) {
+                const runs = await workflowStore.evaluateEventForProject(projectId, rec.result.event, hooks)
+                totalRuns += runs.length
+            }
+        }
+        if (totalRuns > 0) {
+            persistWorkflowStateAsync()
+        }
+        persistPeopleStateAsync()
+        return totalRuns
+    }
+
     function getProjectStats(projectId = '1', { create = true } = {}) {
         const key = String(projectId || '1').trim() || '1'
         const b = create ? getBucket(key) : projectBuckets.get(key)
@@ -515,6 +645,8 @@ export function createDemoServer(options = {}) {
             session_count: b ? getSessions(key).length : 0,
             replay_count: b ? b.replayBlocksBySession.size : 0,
             heatmap_count: b ? b.heatmapEvents.length : 0,
+            people_count: peopleStore.countPeople(key),
+            workflow_count: workflowStore.countWorkflows(key),
         }
     }
 
@@ -534,7 +666,16 @@ export function createDemoServer(options = {}) {
         ensureSurveyStateLoaded,
         persistSurveyStateAsync,
         getProjectStats,
-        deleteProjectBucket: (pid) => projectBuckets.delete(String(pid || '')),
+        deleteProjectBucket: (pid) => {
+            const key = String(pid || '')
+            projectBuckets.delete(key)
+            peopleStore.resetProject(key)
+            workflowStore.deleteByProject(key)
+            surveyStore.deleteByProject(key)
+            persistPeopleStateAsync()
+            persistWorkflowStateAsync()
+            persistSurveyStateAsync()
+        },
         getPublicBaseUrl,
         getDashboardMetrics: (projectId, opts = {}) => {
             const bucket = getBucket(projectId)
@@ -616,6 +757,8 @@ export function createDemoServer(options = {}) {
                     { now, clientIp, anonymizeIps, projectId }
                 )
 
+                await runWorkflowsForRecords(projectId, batchResults, clientIp)
+
                 sendJson(res, 200, {
                     ok: true,
                     project_id: projectId,
@@ -688,9 +831,10 @@ export function createDemoServer(options = {}) {
             if (req.method === 'GET' && pathname === '/api/surveys/active') {
                 await ensureSurveyStateLoaded()
                 const appId = url.searchParams.get('app_id') || ''
+                const explicitPid = resolveExplicitProjectId(req, url)
                 sendJson(res, 200, {
                     ok: true,
-                    surveys: surveyStore.getActiveSurveys(appId),
+                    surveys: surveyStore.getActiveSurveys(appId, explicitPid),
                 })
                 return
             }
@@ -705,12 +849,12 @@ export function createDemoServer(options = {}) {
                 try {
                     const submitInput =
                         auth.mode === 'project_key' && !body.app_id && !body.survey_id
-                            ? { ...body, app_id: auth.project.app_id }
-                            : body
+                            ? { ...body, app_id: auth.project.app_id, project_id: projectId }
+                            : { ...body, project_id: projectId }
                     const { demand, survey } = surveyStore.submitResponse(submitInput)
                     persistSurveyStateAsync()
                     // Emit standard PostHog $survey_sent event into analytics stream
-                    ingestRawEvents(
+                    const surveyEventResults = ingestRawEvents(
                         [
                             {
                                 event: '$survey_sent',
@@ -728,6 +872,7 @@ export function createDemoServer(options = {}) {
                         ],
                         { now: new Date(), clientIp, projectId }
                     )
+                    await runWorkflowsForRecords(projectId, surveyEventResults, clientIp)
                     sendJson(res, 201, { ok: true, project_id: projectId, demand, survey })
                 } catch (err) {
                     sendJson(res, mapStoreErrorStatus(err), {
@@ -742,8 +887,10 @@ export function createDemoServer(options = {}) {
                 if (!(await requireMcpOrAdminAuth(req, res))) return
                 await ensureSurveyStateLoaded()
 
+                const surveyExplicitPid = resolveExplicitProjectId(req, url)
+
                 if (req.method === 'GET' && pathname === '/api/surveys/apps') {
-                    sendJson(res, 200, { ok: true, apps: surveyStore.listApps() })
+                    sendJson(res, 200, { ok: true, apps: surveyStore.listApps({ project_id: surveyExplicitPid }) })
                     return
                 }
 
@@ -753,8 +900,9 @@ export function createDemoServer(options = {}) {
                         surveys: surveyStore.listSurveys({
                             app_id: url.searchParams.get('app_id') || '',
                             status: url.searchParams.get('status') || '',
+                            project_id: surveyExplicitPid,
                         }),
-                        apps: surveyStore.listApps(),
+                        apps: surveyStore.listApps({ project_id: surveyExplicitPid }),
                     })
                     return
                 }
@@ -762,7 +910,8 @@ export function createDemoServer(options = {}) {
                 if (req.method === 'POST' && pathname === '/api/surveys') {
                     const body = await readJsonBody(req)
                     try {
-                        const survey = surveyStore.createSurvey(body)
+                        const targetPid = resolveProjectId(req, url, body)
+                        const survey = surveyStore.createSurvey({ ...body, project_id: targetPid })
                         persistSurveyStateAsync()
                         sendJson(res, 201, { ok: true, survey })
                     } catch (err) {
@@ -782,6 +931,7 @@ export function createDemoServer(options = {}) {
                             status: url.searchParams.get('status') || '',
                             consumer_agent_id: url.searchParams.get('consumer_agent_id') || '',
                             survey_id: url.searchParams.get('survey_id') || '',
+                            project_id: surveyExplicitPid,
                             limit: Number(url.searchParams.get('limit') || 100),
                         }),
                     })
@@ -892,13 +1042,9 @@ export function createDemoServer(options = {}) {
 
                 if (req.method === 'GET' && pathname === '/api/projects') {
                     const list = projectStore.listProjects().map((p) => {
-                        const b = projectBuckets.get(p.id)
                         return {
                             ...p,
-                            event_count: b ? b.records.length : 0,
-                            session_count: b ? getSessions(p.id).length : 0,
-                            replay_count: b ? b.replayBlocksBySession.size : 0,
-                            heatmap_count: b ? b.heatmapEvents.length : 0,
+                            ...getProjectStats(p.id, { create: false }),
                         }
                     })
                     sendJson(res, 200, { ok: true, projects: list })
@@ -973,7 +1119,13 @@ export function createDemoServer(options = {}) {
                         try {
                             const out = projectStore.deleteProject(pid)
                             projectBuckets.delete(pid)
+                            peopleStore.resetProject(pid)
+                            workflowStore.deleteByProject(pid)
+                            surveyStore.deleteByProject(pid)
                             persistProjectStateAsync()
+                            persistPeopleStateAsync()
+                            persistWorkflowStateAsync()
+                            persistSurveyStateAsync()
                             sendJson(res, 200, { ok: true, ...out })
                         } catch (err) {
                             sendJson(res, mapStoreErrorStatus(err), {
@@ -1015,6 +1167,387 @@ export function createDemoServer(options = {}) {
                 return
             }
 
+            if (req.method === 'GET' && pathname === '/api/product-analytics') {
+                await ensurePeopleStateLoaded()
+                const projectId = resolveProjectId(req, url)
+                const data = computeProductAnalytics({
+                    events: getProcessedEvents(projectId),
+                    sessions: getSessions(projectId),
+                    people: peopleStore.listPeople(projectId, { limit: 500 }).people,
+                })
+                sendJson(res, 200, { ok: true, project_id: projectId, data })
+                return
+            }
+
+            if (req.method === 'POST' && pathname === '/api/product-analytics/query') {
+                await ensurePeopleStateLoaded()
+                const body = await readJsonBody(req).catch(() => ({}))
+                const projectId = resolveProjectId(req, url, body)
+                const data = computeProductAnalytics(
+                    {
+                        events: getProcessedEvents(projectId),
+                        sessions: getSessions(projectId),
+                        people: peopleStore.listPeople(projectId, { limit: 500 }).people,
+                    },
+                    body
+                )
+                sendJson(res, 200, { ok: true, project_id: projectId, data })
+                return
+            }
+
+            if (req.method === 'GET' && pathname === '/api/marketing-analytics') {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
+                const goalEvent = url.searchParams.get('goal_event') || 'signup_completed'
+                const attributionModel = url.searchParams.get('attribution') || 'last_touch'
+                const defaultConversionValue = Number(url.searchParams.get('conversion_value') || 99)
+                const data = computeMarketingAnalytics(
+                    {
+                        events: getProcessedEvents(projectId),
+                        sessions: getSessions(projectId),
+                        campaignCosts: bucket.campaignCosts,
+                    },
+                    { goalEvent, attributionModel, defaultConversionValue }
+                )
+                sendJson(res, 200, {
+                    ok: true,
+                    project_id: projectId,
+                    data,
+                    campaignCosts: bucket.campaignCosts,
+                })
+                return
+            }
+
+            if (req.method === 'POST' && pathname === '/api/marketing-analytics/campaigns') {
+                const body = await readJsonBody(req)
+                const projectId = resolveProjectId(req, url, body)
+                const bucket = getBucket(projectId)
+                const campaignName = String(body.campaign || '').trim()
+                if (!campaignName) {
+                    sendJson(res, 400, { ok: false, error: 'Campaign name is required' })
+                    return
+                }
+                const entry = {
+                    id: String(body.id || `cmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+                    project_id: projectId,
+                    campaign: campaignName,
+                    source: String(body.source || '').trim(),
+                    medium: String(body.medium || 'cpc').trim(),
+                    platform: String(body.platform || 'Google Ads').trim(),
+                    channelType: String(body.channelType || 'Paid Search').trim(),
+                    cost: Math.max(0, Number(body.cost) || 0),
+                    impressions: Math.max(0, Math.floor(Number(body.impressions) || 0)),
+                    clicks: Math.max(0, Math.floor(Number(body.clicks) || 0)),
+                    updated_at: new Date().toISOString(),
+                }
+                const idx = bucket.campaignCosts.findIndex(
+                    (c) => c.id === entry.id || c.campaign.toLowerCase() === entry.campaign.toLowerCase()
+                )
+                if (idx >= 0) bucket.campaignCosts[idx] = entry
+                else bucket.campaignCosts.push(entry)
+                sendJson(res, 201, { ok: true, project_id: projectId, campaignCost: entry, campaignCosts: bucket.campaignCosts })
+                return
+            }
+
+            const mktCmpMatch = pathname.match(/^\/api\/marketing-analytics\/campaigns\/([^/]+)$/)
+            if (req.method === 'DELETE' && mktCmpMatch) {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
+                const targetId = decodeURIComponent(mktCmpMatch[1])
+                bucket.campaignCosts = bucket.campaignCosts.filter((c) => c.id !== targetId)
+                sendJson(res, 200, { ok: true, project_id: projectId, deleted: targetId })
+                return
+            }
+
+            if (req.method === 'GET' && pathname === '/api/events') {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
+                const sessions = getSessions(projectId)
+                const sessionChannelMap = new Map(sessions.map((s) => [s.session_id, s.$channel_type || 'Unknown']))
+
+                const eventFilter = (url.searchParams.get('event') || '').trim()
+                const search = (url.searchParams.get('search') || '').trim().toLowerCase()
+                const distinctId = (url.searchParams.get('distinct_id') || '').trim()
+                const channel = (url.searchParams.get('channel') || '').trim()
+                const pathnameFilter = (url.searchParams.get('pathname') || '').trim()
+                const propKey = (url.searchParams.get('prop_key') || '').trim()
+                const propVal = (url.searchParams.get('prop_val') || '').trim().toLowerCase()
+                const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit') || 200)))
+
+                const eventNames = new Set()
+                const paths = new Set()
+                const filtered = []
+
+                for (let i = bucket.records.length - 1; i >= 0; i -= 1) {
+                    const rec = bucket.records[i]
+                    const ev = rec.result?.event || rec.rawEvent || {}
+                    const props = ev.properties || {}
+                    const evName = String(ev.event || '')
+                    const evPath = String(props.$pathname || '')
+                    const sid = props.$session_id
+                    const evChannel = String(
+                        rec.result?.channelClassification?.channelType ||
+                            (sid && sessionChannelMap.get(sid)) ||
+                            ''
+                    )
+                    if (evName) eventNames.add(evName)
+                    if (evPath) paths.add(evPath)
+
+                    if (eventFilter && eventFilter !== 'ALL' && evName !== eventFilter) continue
+                    if (distinctId && String(ev.distinct_id || '') !== distinctId) continue
+                    if (channel && channel !== 'ALL' && evChannel !== channel) continue
+                    if (pathnameFilter && pathnameFilter !== 'ALL' && evPath !== pathnameFilter) continue
+                    if (propKey) {
+                        const actual = props[propKey] ?? ev.person_properties?.[propKey]
+                        if (actual === undefined || actual === null) continue
+                        if (propVal && !String(actual).toLowerCase().includes(propVal)) continue
+                    }
+                    if (search) {
+                        const hay = `${evName} ${ev.distinct_id || ''} ${evPath} ${evChannel} ${JSON.stringify(props)}`.toLowerCase()
+                        if (!hay.includes(search)) continue
+                    }
+
+                    filtered.push({ ...rec, channel_type: evChannel })
+                    if (filtered.length >= limit) break
+                }
+
+                sendJson(res, 200, {
+                    ok: true,
+                    project_id: projectId,
+                    total: bucket.records.length,
+                    events: filtered,
+                    availableEvents: Array.from(eventNames).sort(),
+                    availablePaths: Array.from(paths).sort(),
+                    availableChannels: Array.from(new Set(sessions.map((s) => s.$channel_type).filter(Boolean))).sort(),
+                })
+                return
+            }
+
+            if (req.method === 'GET' && pathname === '/api/heatmaps') {
+                const projectId = resolveProjectId(req, url)
+                const bucket = getBucket(projectId)
+                const data = computeHeatmapAnalytics(
+                    {
+                        events: getProcessedEvents(projectId),
+                        heatmapEvents: bucket.heatmapEvents,
+                    },
+                    {
+                        pathname: url.searchParams.get('pathname') || 'ALL',
+                        typeFilter: url.searchParams.get('type') || 'ALL',
+                        deviceFilter: url.searchParams.get('device') || 'ALL',
+                    }
+                )
+                sendJson(res, 200, { ok: true, project_id: projectId, data })
+                return
+            }
+
+            if (pathname === '/api/people' || pathname.startsWith('/api/people/')) {
+                await ensurePeopleStateLoaded()
+                if (req.method === 'GET' && pathname === '/api/people') {
+                    const projectId = resolveProjectId(req, url)
+                    const out = peopleStore.listPeople(projectId, {
+                        search: url.searchParams.get('search') || '',
+                        filter: url.searchParams.get('filter') || 'all',
+                        limit: Number(url.searchParams.get('limit') || 100),
+                        offset: Number(url.searchParams.get('offset') || 0),
+                    })
+                    sendJson(res, 200, { ok: true, project_id: projectId, ...out })
+                    return
+                }
+
+                if (req.method === 'POST' && pathname === '/api/people') {
+                    const body = await readJsonBody(req)
+                    const projectId = resolveProjectId(req, url, body)
+                    try {
+                        const person = peopleStore.upsertPerson(projectId, body)
+                        persistPeopleStateAsync()
+                        sendJson(res, 201, { ok: true, project_id: projectId, person })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const personMatch = pathname.match(/^\/api\/people\/([^/]+)$/)
+                if (personMatch) {
+                    const projectId = resolveProjectId(req, url)
+                    const personKey = decodeURIComponent(personMatch[1])
+                    if (req.method === 'GET') {
+                        const person = peopleStore.getPerson(projectId, personKey)
+                        if (!person) {
+                            sendJson(res, 404, { ok: false, error: `Person not found: ${personKey}` })
+                            return
+                        }
+                        const bucket = getBucket(projectId)
+                        const idSet = new Set(person.distinct_ids || [person.primary_distinct_id])
+                        const personEvents = bucket.records
+                            .filter((r) => idSet.has(String(r.result?.event?.distinct_id || r.rawEvent?.distinct_id || '')))
+                            .reverse()
+                            .slice(0, 100)
+                        const personSessionSet = new Set(person.session_ids || [])
+                        const personSessions = getSessions(projectId).filter((s) => personSessionSet.has(s.session_id))
+                        const personRecordings = listReplayMetadata(projectId).filter(
+                            (rec) => idSet.has(String(rec.distinct_id || '')) || personSessionSet.has(rec.session_id)
+                        )
+                        sendJson(res, 200, {
+                            ok: true,
+                            project_id: projectId,
+                            person,
+                            events: personEvents,
+                            sessions: personSessions,
+                            recordings: personRecordings,
+                        })
+                        return
+                    }
+                    if (req.method === 'PATCH') {
+                        const body = await readJsonBody(req)
+                        try {
+                            const person = peopleStore.updatePersonProperties(projectId, personKey, body)
+                            persistPeopleStateAsync()
+                            sendJson(res, 200, { ok: true, project_id: projectId, person })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                    if (req.method === 'DELETE') {
+                        try {
+                            const out = peopleStore.deletePerson(projectId, personKey)
+                            persistPeopleStateAsync()
+                            sendJson(res, 200, { ok: true, project_id: projectId, ...out })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                }
+            }
+
+            if (pathname === '/api/workflows' || pathname.startsWith('/api/workflows/')) {
+                await Promise.all([ensureWorkflowStateLoaded(), ensurePeopleStateLoaded(), ensureSurveyStateLoaded()])
+                const projectId = resolveProjectId(req, url)
+
+                if (req.method === 'GET' && pathname === '/api/workflows/templates') {
+                    sendJson(res, 200, { ok: true, templates: workflowStore.listTemplates() })
+                    return
+                }
+                if (req.method === 'GET' && pathname === '/api/workflows/runs') {
+                    sendJson(res, 200, {
+                        ok: true,
+                        project_id: projectId,
+                        runs: workflowStore.listRuns(projectId, {
+                            workflow_id: url.searchParams.get('workflow_id') || '',
+                            limit: Number(url.searchParams.get('limit') || 50),
+                        }),
+                    })
+                    return
+                }
+                if (req.method === 'GET' && pathname === '/api/workflows') {
+                    sendJson(res, 200, {
+                        ok: true,
+                        project_id: projectId,
+                        workflows: workflowStore.listWorkflows(projectId),
+                        runs: workflowStore.listRuns(projectId, { limit: 20 }),
+                        templates: workflowStore.listTemplates(),
+                    })
+                    return
+                }
+                if (req.method === 'POST' && pathname === '/api/workflows') {
+                    const body = await readJsonBody(req)
+                    const targetPid = resolveProjectId(req, url, body)
+                    try {
+                        const workflow = workflowStore.createWorkflow(targetPid, body)
+                        persistWorkflowStateAsync()
+                        sendJson(res, 201, { ok: true, project_id: targetPid, workflow })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const wfTestMatch = pathname.match(/^\/api\/workflows\/([^/]+)\/test$/)
+                if (req.method === 'POST' && wfTestMatch) {
+                    const body = await readJsonBody(req).catch(() => ({}))
+                    const targetPid = resolveProjectId(req, url, body)
+                    const wfId = decodeURIComponent(wfTestMatch[1])
+                    try {
+                        const run = await workflowStore.testWorkflow(
+                            targetPid,
+                            wfId,
+                            body.sample_event || body,
+                            createWorkflowRuntimeHooks(clientIp)
+                        )
+                        persistWorkflowStateAsync()
+                        sendJson(res, 200, { ok: true, project_id: targetPid, run })
+                    } catch (err) {
+                        sendJson(res, mapStoreErrorStatus(err), {
+                            ok: false,
+                            error: err instanceof Error ? err.message : String(err),
+                        })
+                    }
+                    return
+                }
+
+                const wfMatch = pathname.match(/^\/api\/workflows\/([^/]+)$/)
+                if (wfMatch) {
+                    const wfId = decodeURIComponent(wfMatch[1])
+                    if (req.method === 'GET') {
+                        const workflow = workflowStore.getWorkflow(projectId, wfId)
+                        if (!workflow) {
+                            sendJson(res, 404, { ok: false, error: `Workflow not found: ${wfId}` })
+                            return
+                        }
+                        sendJson(res, 200, {
+                            ok: true,
+                            project_id: projectId,
+                            workflow,
+                            runs: workflowStore.listRuns(projectId, { workflow_id: wfId, limit: 30 }),
+                        })
+                        return
+                    }
+                    if (req.method === 'PATCH') {
+                        const body = await readJsonBody(req)
+                        const targetPid = resolveProjectId(req, url, body)
+                        try {
+                            const workflow = workflowStore.updateWorkflow(targetPid, wfId, body)
+                            persistWorkflowStateAsync()
+                            sendJson(res, 200, { ok: true, project_id: targetPid, workflow })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                    if (req.method === 'DELETE') {
+                        try {
+                            const out = workflowStore.deleteWorkflow(projectId, wfId)
+                            persistWorkflowStateAsync()
+                            sendJson(res, 200, { ok: true, project_id: projectId, ...out })
+                        } catch (err) {
+                            sendJson(res, mapStoreErrorStatus(err), {
+                                ok: false,
+                                error: err instanceof Error ? err.message : String(err),
+                            })
+                        }
+                        return
+                    }
+                }
+            }
+
             if (req.method === 'POST' && pathname === '/api/demo/seed') {
                 const seedBody = await readJsonBody(req).catch(() => ({}))
                 const projectId = resolveProjectId(req, url, seedBody)
@@ -1023,7 +1556,12 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0001-7000-8000-000000000001',
                         uid: 'seed_user_1',
-                        url: 'https://demo.cloudnote.app/?utm_source=google&utm_medium=cpc&gclid=gc_seed_1',
+                        name: 'Lin Wei',
+                        email: 'linwei@acme.io',
+                        company: 'Acme Corp',
+                        plan: 'pro',
+                        revenue: 199,
+                        url: 'https://demo.cloudnote.app/?utm_source=google&utm_medium=cpc&utm_campaign=cloudnote_search_q4&gclid=gc_seed_1',
                         ref: 'https://www.google.com/',
                         browser: 'Chrome',
                         os: 'macOS',
@@ -1036,7 +1574,12 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0002-7000-8000-000000000002',
                         uid: 'seed_user_2',
-                        url: 'https://demo.cloudnote.app/?utm_source=chatgpt.com',
+                        name: 'Chen Min',
+                        email: 'chenmin@nova.ai',
+                        company: 'Nova Labs',
+                        plan: 'pro',
+                        revenue: 149,
+                        url: 'https://demo.cloudnote.app/?utm_source=chatgpt.com&utm_campaign=ai_discovery',
                         ref: 'https://chat.openai.com/',
                         browser: 'Chrome',
                         os: 'Windows',
@@ -1049,7 +1592,11 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0003-7000-8000-000000000003',
                         uid: 'seed_user_3',
-                        url: 'https://demo.cloudnote.app/',
+                        name: 'Zhang Yu',
+                        email: 'zhangyu@studio.dev',
+                        company: 'Pixel Studio',
+                        plan: 'free',
+                        url: 'https://demo.cloudnote.app/?utm_campaign=ai_discovery',
                         ref: 'https://claude.ai/',
                         browser: 'Safari',
                         os: 'macOS',
@@ -1061,7 +1608,7 @@ export function createDemoServer(options = {}) {
                     },
                     {
                         sid: '0193a100-0004-7000-8000-000000000004',
-                        uid: 'seed_user_4',
+                        uid: 'anon_seed_4',
                         url: 'https://demo.cloudnote.app/',
                         ref: '$direct',
                         browser: 'Microsoft Edge',
@@ -1074,7 +1621,12 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0005-7000-8000-000000000005',
                         uid: 'seed_user_5',
-                        url: 'https://demo.cloudnote.app/?utm_source=weekly_digest&utm_medium=email',
+                        name: 'Sara Kim',
+                        email: 'sara@orbit.co',
+                        company: 'Orbit Co',
+                        plan: 'starter',
+                        revenue: 79,
+                        url: 'https://demo.cloudnote.app/?utm_source=weekly_digest&utm_medium=email&utm_campaign=weekly_digest_jan',
                         ref: '$direct',
                         browser: 'Safari',
                         os: 'iOS',
@@ -1085,8 +1637,8 @@ export function createDemoServer(options = {}) {
                     },
                     {
                         sid: '0193a100-0006-7000-8000-000000000006',
-                        uid: 'seed_user_6',
-                        url: 'https://demo.cloudnote.app/?fbclid=fb_seed_99',
+                        uid: 'anon_seed_6',
+                        url: 'https://demo.cloudnote.app/?fbclid=fb_seed_99&utm_campaign=winter_social_promo',
                         ref: 'https://m.facebook.com/',
                         browser: 'Chrome',
                         os: 'Android',
@@ -1098,6 +1650,10 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0007-7000-8000-000000000007',
                         uid: 'seed_user_7',
+                        name: 'Alex Zhou',
+                        email: 'alex@cloud.dev',
+                        company: 'CloudDev',
+                        plan: 'free',
                         url: 'https://demo.cloudnote.app/',
                         ref: 'https://www.google.com/search?q=cloudnote',
                         browser: 'Firefox',
@@ -1110,7 +1666,12 @@ export function createDemoServer(options = {}) {
                     {
                         sid: '0193a100-0008-7000-8000-000000000008',
                         uid: 'seed_user_8',
-                        url: 'https://demo.cloudnote.app/',
+                        name: 'Maya Patel',
+                        email: 'maya@hnbuilder.io',
+                        company: 'BuilderHQ',
+                        plan: 'pro',
+                        revenue: 199,
+                        url: 'https://demo.cloudnote.app/?utm_campaign=hn_launch',
                         ref: 'https://news.ycombinator.com/',
                         browser: 'Chrome',
                         os: 'macOS',
@@ -1222,13 +1783,75 @@ export function createDemoServer(options = {}) {
                                 $browser: p.browser,
                                 $os: p.os,
                                 $device_type: p.device,
-                                plan: 'pro',
+                                plan: p.plan || 'pro',
+                                revenue: p.revenue || 99,
+                            },
+                        })
+                    }
+                    if (p.email) {
+                        rawSeedEvents.push({
+                            event: '$identify',
+                            distinct_id: p.uid,
+                            timestamp: new Date(baseTs + p.steps.length * 14 * 1000 + 3000).toISOString(),
+                            properties: {
+                                $session_id: p.sid,
+                                $set: {
+                                    email: p.email,
+                                    name: p.name,
+                                    company: p.company,
+                                    plan: p.plan || 'free',
+                                },
                             },
                         })
                     }
                 }
 
-                ingestRawEvents(rawSeedEvents, { now: new Date(nowMs), clientIp: '198.51.100.24', projectId })
+                const seedResults = ingestRawEvents(rawSeedEvents, { now: new Date(nowMs), clientIp: '198.51.100.24', projectId })
+                const seedBucket = getBucket(projectId)
+                if (seedBucket.campaignCosts.length === 0) {
+                    seedBucket.campaignCosts.push(
+                        {
+                            id: 'cmp_seed_google',
+                            project_id: projectId,
+                            campaign: 'cloudnote_search_q4',
+                            source: 'google',
+                            medium: 'cpc',
+                            platform: 'Google Ads',
+                            channelType: 'Paid Search',
+                            cost: 180,
+                            impressions: 12400,
+                            clicks: 360,
+                            updated_at: new Date(nowMs).toISOString(),
+                        },
+                        {
+                            id: 'cmp_seed_meta',
+                            project_id: projectId,
+                            campaign: 'winter_social_promo',
+                            source: 'meta',
+                            medium: 'paid_social',
+                            platform: 'Meta Ads',
+                            channelType: 'Paid Social',
+                            cost: 95,
+                            impressions: 18600,
+                            clicks: 245,
+                            updated_at: new Date(nowMs).toISOString(),
+                        },
+                        {
+                            id: 'cmp_seed_email',
+                            project_id: projectId,
+                            campaign: 'weekly_digest_jan',
+                            source: 'weekly_digest',
+                            medium: 'email',
+                            platform: 'Email',
+                            channelType: 'Email',
+                            cost: 30,
+                            impressions: 4200,
+                            clicks: 310,
+                            updated_at: new Date(nowMs).toISOString(),
+                        }
+                    )
+                }
+                await runWorkflowsForRecords(projectId, seedResults, '198.51.100.24')
 
                 // Also seed 3 multi-channel Session Replay recordings through the real Brotli pipeline
                 const replaySeedBase1 = nowMs - 26 * 60 * 1000
@@ -1406,7 +2029,6 @@ export function createDemoServer(options = {}) {
                     },
                 ], { projectId })
 
-                const seedBucket = getBucket(projectId)
                 const metrics = computeDashboardMetrics({
                     events: getProcessedEvents(projectId),
                     sessions: getSessions(projectId),
@@ -1525,8 +2147,13 @@ export function createDemoServer(options = {}) {
                 const bucket = getBucket(projectId)
                 bucket.records = []
                 bucket.heatmapEvents = []
+                bucket.campaignCosts = []
                 bucket.replayRawBySession.clear()
                 bucket.replayBlocksBySession.clear()
+                peopleStore.resetProject(projectId)
+                workflowStore.resetRuns(projectId)
+                persistPeopleStateAsync()
+                persistWorkflowStateAsync()
                 sendJson(res, 200, {
                     ok: true,
                     project_id: projectId,
@@ -1605,6 +2232,8 @@ export function createDemoServer(options = {}) {
     server.cloudManager = cloudManager
     server.surveyStore = surveyStore
     server.projectStore = projectStore
+    server.peopleStore = peopleStore
+    server.workflowStore = workflowStore
     server.on('close', () => {
         if (autoFlushTimer) {
             clearInterval(autoFlushTimer)

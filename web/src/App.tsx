@@ -3,9 +3,13 @@ import { Loader2 } from 'lucide-react'
 import { AppShell } from '@/components/AppShell'
 import { AuthGate } from '@/components/AuthGate'
 import { WebAnalyticsPage } from '@/pages/WebAnalyticsPage'
+import { ProductAnalyticsPage } from '@/pages/ProductAnalyticsPage'
+import { MarketingAnalyticsPage } from '@/pages/MarketingAnalyticsPage'
 import { SessionReplayPage } from '@/pages/SessionReplayPage'
 import { ActivityPage } from '@/pages/ActivityPage'
 import { HeatmapsPage } from '@/pages/HeatmapsPage'
+import { PeoplePage } from '@/pages/PeoplePage'
+import { WorkflowsPage } from '@/pages/WorkflowsPage'
 import { SurveysPage } from '@/pages/SurveysPage'
 import { UnimplementedFeaturePage } from '@/pages/UnimplementedFeaturePage'
 import { TestingMiscPage } from '@/pages/TestingMiscPage'
@@ -23,7 +27,7 @@ import type { AuthStatus, ProjectRecord } from '@/types/analytics'
 export function App() {
   const [authReady, setAuthReady] = useState(false)
   const [authStatus, setAuthStatus] = useState<AuthStatus>(getAuthStatus())
-  const [pathname, setPathname] = useState(() => window.location.pathname || '/')
+  const [pathname, setPathname] = useState(() => `${window.location.pathname || '/'}${window.location.search || ''}`)
   const [projects, setProjects] = useState<ProjectRecord[]>([])
   const [activeProjectId, setActiveProjectIdState] = useState<string>(() => getActiveProjectId())
   const [lastIssuedKey, setLastIssuedKey] = useState<{
@@ -59,7 +63,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    const onPop = () => setPathname(window.location.pathname || '/')
+    const onPop = () => setPathname(`${window.location.pathname || '/'}${window.location.search || ''}`)
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
   }, [])
@@ -107,7 +111,8 @@ export function App() {
   }
 
   const navigate = (nextPath: string) => {
-    if (nextPath !== window.location.pathname) {
+    const currentFull = `${window.location.pathname}${window.location.search}`
+    if (nextPath !== currentFull) {
       window.history.pushState({}, '', nextPath)
     }
     setPathname(nextPath)
@@ -129,20 +134,29 @@ export function App() {
   }
 
   const activeItem = findNavItemByPath(pathname)
+  const searchQuery = pathname.includes('?') ? pathname.slice(pathname.indexOf('?')) : ''
 
   const renderPage = () => {
     if (!activeItem.implemented) {
       return <UnimplementedFeaturePage item={activeItem} onNavigate={navigate} />
     }
     switch (activeItem.id) {
+      case 'product-analytics':
+        return <ProductAnalyticsPage key={activeProjectId} />
+      case 'marketing-analytics':
+        return <MarketingAnalyticsPage key={activeProjectId} />
       case 'session-replay':
         return <SessionReplayPage key={activeProjectId} />
-      case 'activity':
-        return <ActivityPage key={activeProjectId} />
+      case 'events':
+        return <ActivityPage key={activeProjectId} onNavigate={navigate} />
       case 'heatmaps':
         return <HeatmapsPage key={activeProjectId} />
+      case 'people':
+        return <PeoplePage key={`${activeProjectId}-${searchQuery}`} initialSearch={searchQuery} onNavigate={navigate} />
+      case 'workflows':
+        return <WorkflowsPage key={activeProjectId} onNavigate={navigate} />
       case 'surveys':
-        return <SurveysPage key="surveys" onNavigate={navigate} />
+        return <SurveysPage key={activeProjectId} onNavigate={navigate} />
       case 'testing':
         return <TestingMiscPage key={activeProjectId} onNavigate={navigate} />
       case 'web-analytics':

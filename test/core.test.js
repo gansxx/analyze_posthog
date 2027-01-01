@@ -13,6 +13,12 @@ import {
     chainToElements,
     classifyChannelType,
     computeDashboardMetrics,
+    computeHeatmapAnalytics,
+    computeMarketingAnalytics,
+    computeProductAnalytics,
+    createPeopleStore,
+    createWorkflowStore,
+    isSafeWebhookUrl,
     createSegmentsFromSegmentationEvents,
     decideProcessPerson,
     decompressReplayBlock,
@@ -1290,6 +1296,328 @@ test('multi-route MCP v2: create_project key issuance, privilege separation, key
             explicitTools.body.result.tools.map((t) => t.name).sort(),
             ['create_project', 'get_project_metrics']
         )
+    } finally {
+        await new Promise((resolve) => server.close(resolve))
+    }
+})
+
+test('people store: $identify alias merge, $set_once immutability, $set overwrite, $unset, and project isolation', () => {
+    const store = createPeopleStore()
+    store.ingestEvent(
+        '1',
+        {
+            event: '$pageview',
+            distinct_id: 'anon_xyz',
+            timestamp: '2026-12-10T10:00:00.000Z',
+            person_mode: 'full',
+            properties: {
+                $session_id: 's1',
+                $set: { utm_source: 'google' },
+                $set_once: { $initial_utm_source: 'google', $initial_pathname: '/' },
+            },
+        },
+        {}
+    )
+    store.ingestEvent(
+        '1',
+        {
+            event: '$identify',
+            distinct_id: 'user_42',
+            timestamp: '2026-12-10T10:05:00.000Z',
+            person_mode: 'full',
+            properties: {
+                $session_id: 's1',
+                $anon_distinct_id: 'anon_xyz',
+                $set: { email: 'alice@acme.io', name: 'Alice', plan: 'pro', temp_flag: 'drop_me' },
+                $set_once: { $initial_utm_source: 'direct' },
+                $unset: ['temp_flag'],
+            },
+        },
+        { properties: { $anon_distinct_id: 'anon_xyz' } }
+    )
+    // Same distinct_id in project '2' stays isolated
+    store.ingestEvent('2', {
+        event: '$pageview',
+        distinct_id: 'user_42',
+        timestamp: '2026-12-10T10:06:00.000Z',
+        person_mode: 'full',
+        properties: { $set: { plan: 'free' } },
+    })
+
+    const p1List = store.listPeople('1')
+    assert.equal(p1List.summary.total, 1)
+    assert.equal(p1List.summary.identified, 1)
+    const p1 = p1List.people[0]
+    assert.deepEqual(p1.distinct_ids.sort(), ['anon_xyz', 'user_42'])
+    assert.equal(p1.event_count, 2)
+    assert.equal(p1.email, 'alice@acme.io')
+    assert.equal(p1.properties.plan, 'pro')
+    assert.equal(p1.properties.$initial_utm_source, 'google')
+    assert.equal('temp_flag' in p1.properties, false)
+
+    const p2 = store.getPerson('2', 'user_42')
+    assert.ok(p2)
+    assert.equal(p2.properties.plan, 'free')
+    assert.notEqual(p2.id, p1.id)
+})
+
+test('product, marketing, and heatmap analytics engines compute accurate metrics and attribution', () => {
+    const batch = processWebAnalyticsBatch(
+        [
+            {
+                event: '$pageview',
+                distinct_id: 'm1',
+                timestamp: '2026-12-10T10:00:00.000Z',
+                properties: {
+                    $current_url: 'https://demo.app/?utm_source=google&utm_medium=cpc&utm_campaign=search_q4&gclid=gc1',
+                    $session_id: '0193b100-0001-7000-8000-000000000001',
+                    $viewport_width: 1280,
+                    $viewport_height: 800,
+                    $heatmap_data: {
+                        'https://demo.app/': [{ x: 320, y: 160, target_fixed: false, type: 'click' }],
+                    },
+                },
+            },
+            {
+                event: '$autocapture',
+                distinct_id: 'm1',
+                timestamp: '2026-12-10T10:00:10.000Z',
+                properties: {
+                    $current_url: 'https://demo.app/',
+                    $session_id: '0193b100-0001-7000-8000-000000000001',
+                    $device_type: 'Desktop',
+                    $elements: [{ tag_name: 'button', $el_text: 'Start Free', attr__class: 'btn-primary' }],
+                },
+            },
+            {
+                event: '$pageview',
+                distinct_id: 'm1',
+                timestamp: '2026-12-10T10:01:00.000Z',
+                properties: {
+                    $current_url: 'https://demo.app/pricing',
+                    $session_id: '0193b100-0002-7000-8000-000000000002',
+                    $referring_domain: 'chat.openai.com',
+                    utm_source: 'chatgpt.com',
+                    utm_campaign: 'ai_ref',
+                    $viewport_width: 1280,
+                    $viewport_height: 800,
+                    $prev_pageview_pathname: '/',
+                    $prev_pageview_max_scroll: 600,
+                },
+            },
+            {
+                event: 'signup_completed',
+                distinct_id: 'm1',
+                timestamp: '2026-12-10T10:01:30.000Z',
+                properties: {
+                    $current_url: 'https://demo.app/signup',
+                    $session_id: '0193b100-0002-7000-8000-000000000002',
+                    plan: 'pro',
+                    revenue: 100,
+                },
+            },
+        ],
+        { projectId: 'proj_x' }
+    )
+
+    // Heatmap analytics tags project_id and parses clickmap
+    assert.equal(batch.heatmapEvents[0].project_id, 'proj_x')
+    const hm = computeHeatmapAnalytics({ events: batch.events, heatmapEvents: batch.heatmapEvents })
+    assert.equal(hm.summary.clickCount, 1)
+    assert.equal(hm.summary.scrollSampleCount, 1)
+    assert.equal(hm.topElements[0].text, 'Start Free')
+
+    // Product analytics
+    const pa = computeProductAnalytics({ events: batch.events, sessions: batch.sessions })
+    assert.equal(pa.funnels.overallConversionPct, 100)
+    assert.ok(pa.trends.buckets.length > 0)
+    assert.ok(pa.retention.cohorts.length > 0)
+    assert.ok(pa.lifecycle.length > 0)
+    assert.ok(pa.paths.transitions.length > 0)
+
+    // Marketing analytics: first_touch vs last_touch vs linear
+    const campaignCosts = [
+        { id: 'c1', campaign: 'search_q4', source: 'google', medium: 'cpc', platform: 'Google Ads', channelType: 'Paid Search', cost: 50, impressions: 1000, clicks: 100 },
+    ]
+    const mktFirst = computeMarketingAnalytics({ events: batch.events, sessions: batch.sessions, campaignCosts }, { attributionModel: 'first_touch' })
+    const mktLast = computeMarketingAnalytics({ events: batch.events, sessions: batch.sessions, campaignCosts }, { attributionModel: 'last_touch' })
+    const mktLinear = computeMarketingAnalytics({ events: batch.events, sessions: batch.sessions, campaignCosts }, { attributionModel: 'linear' })
+
+    const sFirst = mktFirst.campaigns.find((c) => c.campaign === 'search_q4')
+    const sLast = mktLast.campaigns.find((c) => c.campaign === 'search_q4')
+    const sLinear = mktLinear.campaigns.find((c) => c.campaign === 'search_q4')
+    assert.equal(sFirst.conversions, 1)
+    assert.equal(sFirst.roas, 2)
+    assert.equal(sFirst.ctrPct, 10)
+    assert.equal(sFirst.cpc, 0.5)
+    assert.equal(sLast.conversions, 0)
+    assert.equal(sLinear.conversions, 0.5)
+})
+
+test('workflows engine: SSRF guard and loop prevention', async () => {
+    assert.equal(isSafeWebhookUrl('http://127.0.0.1:8080/hook'), false)
+    assert.equal(isSafeWebhookUrl('http://169.254.169.254/latest/meta-data'), false)
+    assert.equal(isSafeWebhookUrl('https://hooks.example.com/ok'), true)
+
+    const wfStore = createWorkflowStore()
+    const wf = wfStore.createWorkflow('1', { template_id: 'tpl_onboarding_pro', status: 'active' })
+    assert.ok(wf.id)
+
+    // Events emitted by workflows must NOT re-trigger workflows
+    const skipped = await wfStore.evaluateEventForProject('1', {
+        event: 'signup_completed',
+        distinct_id: 'loop_user',
+        properties: { plan: 'pro', $from_workflow_id: wf.id },
+    })
+    assert.equal(skipped.length, 0)
+
+    // Live SSRF block when dry_run is false
+    const badWf = wfStore.createWorkflow('1', {
+        name: 'Bad SSRF Webhook',
+        status: 'active',
+        trigger: { type: 'event', event_name: 'custom_ping', filters: [] },
+        actions: [
+            { id: 'w1', type: 'http_webhook', name: 'Bad Hook', config: { url: 'http://127.0.0.1:9999/secret', dry_run: false } },
+        ],
+    })
+    const run = await wfStore.testWorkflow('1', badWf.id, { event: 'custom_ping', distinct_id: 'u1' })
+    assert.equal(run.status, 'failed')
+    assert.equal(run.steps[0].status, 'error')
+})
+
+test('full multi-project isolation across product, marketing, events, heatmaps, people, workflows, and surveys', async () => {
+    const server = createDemoServer({ ingestApiKey: 'iso-key' })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const baseUrl = `http://127.0.0.1:${addr.port}`
+    const h = (pid) => ({ 'Content-Type': 'application/json', 'X-API-Key': 'iso-key', 'X-Project-Id': pid })
+
+    try {
+        // Create Project B
+        const projRes = await fetch(`${baseUrl}/api/projects`, {
+            method: 'POST',
+            headers: h('1'),
+            body: JSON.stringify({ name: 'Project Beta', app_id: 'beta-app' }),
+        })
+        assert.equal(projRes.status, 201)
+        const projB = (await projRes.json()).project.id
+
+        // Create active workflow ONLY in Project A ('1')
+        const wfRes = await fetch(`${baseUrl}/api/workflows`, {
+            method: 'POST',
+            headers: h('1'),
+            body: JSON.stringify({ template_id: 'tpl_rageclick_demand', status: 'active' }),
+        })
+        assert.equal(wfRes.status, 201)
+
+        // Create survey ONLY in Project B
+        const survBRes = await fetch(`${baseUrl}/api/surveys`, {
+            method: 'POST',
+            headers: h(projB),
+            body: JSON.stringify({ name: 'Beta Survey', app_id: 'beta-app', github_repo: 'gansxx/beta' }),
+        })
+        assert.equal(survBRes.status, 201)
+
+        // Add campaign spend ONLY in Project A
+        await fetch(`${baseUrl}/api/marketing-analytics/campaigns`, {
+            method: 'POST',
+            headers: h('1'),
+            body: JSON.stringify({ campaign: 'alpha_camp', cost: 200, impressions: 5000, clicks: 200 }),
+        })
+
+        // Trigger rageclick in Project A -> should execute workflow -> tag person + create demand in Project A
+        await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: h('1'),
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$rageclick',
+                        distinct_id: 'shared_user_id',
+                        properties: {
+                            $current_url: 'https://alpha.example.com/pricing',
+                            $session_id: '0193c100-0001-7000-8000-000000000001',
+                            $viewport_width: 1280,
+                            $viewport_height: 800,
+                            $heatmap_data: {
+                                'https://alpha.example.com/pricing': [{ x: 200, y: 120, target_fixed: false, type: 'rageclick' }],
+                            },
+                        },
+                    },
+                ],
+            }),
+        })
+
+        // Capture a pageview in Project B with SAME distinct_id
+        await fetch(`${baseUrl}/api/capture`, {
+            method: 'POST',
+            headers: h(projB),
+            body: JSON.stringify({
+                batch: [
+                    {
+                        event: '$pageview',
+                        distinct_id: 'shared_user_id',
+                        properties: { $current_url: 'https://beta.example.com/', $session_id: '0193c200-0001-7000-8000-000000000001' },
+                    },
+                ],
+            }),
+        })
+
+        // Verify strict isolation across EVERY module
+        const evA = await (await fetch(`${baseUrl}/api/events`, { headers: h('1') })).json()
+        const evB = await (await fetch(`${baseUrl}/api/events`, { headers: h(projB) })).json()
+        assert.equal(evA.total, 1)
+        assert.equal(evB.total, 1)
+
+        const hmA = (await (await fetch(`${baseUrl}/api/heatmaps`, { headers: h('1') })).json()).data
+        const hmB = (await (await fetch(`${baseUrl}/api/heatmaps`, { headers: h(projB) })).json()).data
+        assert.equal(hmA.summary.rageclickCount, 1)
+        assert.equal(hmB.summary.totalPoints, 0)
+
+        const paA = (await (await fetch(`${baseUrl}/api/product-analytics`, { headers: h('1') })).json()).data
+        const paB = (await (await fetch(`${baseUrl}/api/product-analytics`, { headers: h(projB) })).json()).data
+        assert.equal(paA.summary.totalEvents, 1)
+        assert.equal(paB.summary.totalEvents, 1)
+
+        const mktA = (await (await fetch(`${baseUrl}/api/marketing-analytics`, { headers: h('1') })).json()).data
+        const mktB = (await (await fetch(`${baseUrl}/api/marketing-analytics`, { headers: h(projB) })).json()).data
+        assert.equal(mktA.overview.totalSpend, 200)
+        assert.equal(mktB.overview.totalSpend, 0)
+
+        const pA = await (await fetch(`${baseUrl}/api/people/shared_user_id`, { headers: h('1') })).json()
+        const pB = await (await fetch(`${baseUrl}/api/people/shared_user_id`, { headers: h(projB) })).json()
+        assert.equal(pA.person.properties.ux_friction_flagged, true)
+        assert.equal(pB.person.properties.ux_friction_flagged, undefined)
+
+        const wfRunsA = await (await fetch(`${baseUrl}/api/workflows/runs`, { headers: h('1') })).json()
+        const wfRunsB = await (await fetch(`${baseUrl}/api/workflows/runs`, { headers: h(projB) })).json()
+        assert.equal(wfRunsA.runs.length, 1)
+        assert.equal(wfRunsA.runs[0].status, 'succeeded')
+        assert.equal(wfRunsB.runs.length, 0)
+
+        const survA = await (await fetch(`${baseUrl}/api/surveys`, { headers: h('1') })).json()
+        const survB = await (await fetch(`${baseUrl}/api/surveys`, { headers: h(projB) })).json()
+        assert.ok(survA.surveys.every((s) => s.name !== 'Beta Survey'))
+        assert.equal(survB.surveys.length, 1)
+        assert.equal(survB.surveys[0].name, 'Beta Survey')
+
+        const demA = await (await fetch(`${baseUrl}/api/surveys/demands`, { headers: h('1') })).json()
+        const demB = await (await fetch(`${baseUrl}/api/surveys/demands`, { headers: h(projB) })).json()
+        assert.equal(demA.demands.length, 1)
+        assert.equal(demB.demands.length, 0)
+
+        // Resetting Project B does NOT touch Project A
+        await fetch(`${baseUrl}/api/reset`, { method: 'POST', headers: h(projB) })
+        const evAAfter = await (await fetch(`${baseUrl}/api/events`, { headers: h('1') })).json()
+        const evBAfter = await (await fetch(`${baseUrl}/api/events`, { headers: h(projB) })).json()
+        assert.equal(evAAfter.total, 1)
+        assert.equal(evBAfter.total, 0)
+
+        // Deleting Project B cleans up Project B surveys/workflows/people without touching Project A
+        const delRes = await fetch(`${baseUrl}/api/projects/${projB}`, { method: 'DELETE', headers: h('1') })
+        assert.equal(delRes.status, 200)
+        const demAAfter = await (await fetch(`${baseUrl}/api/surveys/demands`, { headers: h('1') })).json()
+        assert.equal(demAAfter.demands.length, 1)
     } finally {
         await new Promise((resolve) => server.close(resolve))
     }

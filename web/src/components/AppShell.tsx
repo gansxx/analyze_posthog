@@ -66,7 +66,7 @@ export function AppShell({
     }
   }
 
-  const normalizedCurrent = currentPath === '/dashboard' || currentPath === '/dashboard/' ? '/' : currentPath
+  const normalizedCurrent = activeItem.path
 
   const filteredGroups = useMemo(() => {
     const q = sidebarQuery.trim().toLowerCase()
@@ -75,7 +75,9 @@ export function AppShell({
       item.label.toLowerCase().includes(q) ||
       item.subtitle.toLowerCase().includes(q)
     return {
-      core: NAV_ITEMS.filter((i) => i.group === 'core' && match(i)),
+      analytics: NAV_ITEMS.filter((i) => i.group === 'analytics' && match(i)),
+      people: NAV_ITEMS.filter((i) => i.group === 'people' && match(i)),
+      automate: NAV_ITEMS.filter((i) => i.group === 'automate' && match(i)),
       suite: NAV_ITEMS.filter((i) => i.group === 'suite' && match(i)),
       testing: NAV_ITEMS.filter((i) => i.group === 'testing' && match(i)),
     }
@@ -231,12 +233,74 @@ export function AppShell({
       {/* Navigation groups */}
       <ScrollArea className="flex-1 px-2">
         <div className="space-y-4 pb-4">
-          {filteredGroups.core.length > 0 && (
+          {filteredGroups.analytics.length > 0 && (
             <div className="space-y-0.5">
               <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                核心分析
+                Analytics · 数据分析
               </div>
-              {filteredGroups.core.map((item) => {
+              {filteredGroups.analytics.map((item) => {
+                const Icon = item.icon
+                const active = normalizedCurrent === item.path
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavClick(item.path)}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors text-left',
+                      active
+                        ? 'bg-white text-primary font-semibold shadow-[0_1px_2px_rgba(29,31,39,0.06)] border border-border'
+                        : 'text-sidebar-foreground hover:bg-sidebar-accent border border-transparent'
+                    )}
+                  >
+                    <Icon className={cn('h-3.5 w-3.5 shrink-0', active ? 'text-primary' : 'text-muted-foreground')} />
+                    <span className="truncate flex-1">{item.label}</span>
+                    <span className="text-[10px] text-muted-foreground font-normal hidden xl:inline">
+                      {item.subtitle}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {filteredGroups.people.length > 0 && (
+            <div className="space-y-0.5">
+              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                People · 用户档案
+              </div>
+              {filteredGroups.people.map((item) => {
+                const Icon = item.icon
+                const active = normalizedCurrent === item.path
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleNavClick(item.path)}
+                    className={cn(
+                      'flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors text-left',
+                      active
+                        ? 'bg-white text-primary font-semibold shadow-[0_1px_2px_rgba(29,31,39,0.06)] border border-border'
+                        : 'text-sidebar-foreground hover:bg-sidebar-accent border border-transparent'
+                    )}
+                  >
+                    <Icon className={cn('h-3.5 w-3.5 shrink-0', active ? 'text-primary' : 'text-muted-foreground')} />
+                    <span className="truncate flex-1">{item.label}</span>
+                    <span className="text-[10px] text-muted-foreground font-normal hidden xl:inline">
+                      {item.subtitle}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {filteredGroups.automate.length > 0 && (
+            <div className="space-y-0.5">
+              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Automate · 自动化
+              </div>
+              {filteredGroups.automate.map((item) => {
                 const Icon = item.icon
                 const active = normalizedCurrent === item.path
                 return (
